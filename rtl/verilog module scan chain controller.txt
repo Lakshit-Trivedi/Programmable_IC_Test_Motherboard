@@ -1,0 +1,248 @@
+module scan_chain_controller (
+    input  wire        clk,                 // 50 MHz FPGA Native Clock
+    input  wire        reset_n,             // Active-Low System Reset
+    
+    // Control Parameters from Nios II PIOs
+    input  wire        start,               // Pulse/Level trigger from scan_start_pio
+    input  wire        test_mode,           // 1 = Capture Dout readback; 0 = Transmit only
+    input  wire [7:0]  freq_div,            // Clock divider constant n >= 2 (e.g., 50 -> 1 MHz)
+    input  wire [15:0] scan_len_m,          // Total binary bit length m dynamically set by Nios II
+
+    // Physical GPIO Header Pins to DUT
+    output reg         dut_din,             // Serial Data Output to DUT
+    output reg         dut_rst,             // Reset to DUT (0 = Idle/Reset, 1 = Active)
+    output reg         dut_clk,             // Divided Clock (50MHz / n) to DUT
+    input  wire        dut_dout,            // Serial Data Input from DUT
+
+    // Avalon-MM Dual-Port RAM s2 Interface
+    output reg  [5:0]  ram_address,         // 6-bit word address (0 to 63)
+    output wire        ram_chipselect,      // Active High Chip Select
+    output wire        ram_clken,           // Clock Enable
+    output reg         ram_read,            // Read Enable
+    input  wire [31:0] ram_readdata,        // 32-bit word read from RAM
+    output reg         ram_write,           // Write Enable (for Dout capture)
+    output reg  [31:0] ram_writedata,       // 32-bit word write to RAM
+    output wire [3:0]  ram_byteenable,      // Byte Enables
+
+    // Status Signals
+    output reg         busy,                // High during scan execution
+    output reg         done                 // 1-cycle completion pulse
+);
+
+    // FSM State Encoding
+    localparam ST_IDLE      = 3'd0;
+    localparam ST_RAM_FETCH = 3'd1;
+    localparam ST_RAM_LATCH = 3'd2;
+    localparam ST_TX_SHIFT  = 3'd3;
+    localparam ST_RX_SHIFT  = 3'd4;
+    localparam ST_DONE      = 3'd5;
+
+    reg [2:0]  state;
+    reg [7:0]  clk_cnt;
+    reg [15:0] tx_bit_cnt;
+    reg [15:0] rx_bit_cnt;
+    reg [4:0]  word_bit_idx;     // 0 to 31 bit-counter within word
+    reg [31:0] shift_out_reg;
+    reg [31:0] next_word_reg;    // Prefetched next 32-bit word from RAM
+    reg [31:0] shift_in_reg;
+    reg        clk_enable;
+    reg        ram_read_d;       // 1-cycle delayed read valid flag for synchronous RAM
+    reg        start_d;          // Previous cycle of start for rising-edge detection
+
+    assign ram_chipselect = 1'b1;
+    assign ram_clken      = 1'b1;
+    assign ram_byteenable = 4'hF;
+
+    // Clock Divider Logic: Clamp n >= 2 (max 25 MHz) to prevent underflow
+    wire [7:0] eff_div  = (freq_div < 8'd2) ? 8'd2 : freq_div;
+    wire [7:0] half_div = (eff_div >> 1);
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            clk_cnt <= 8'd0;
+            dut_clk <= 1'b0;
+        end else if (clk_enable) begin
+            if (clk_cnt >= (half_div - 1'b1)) begin
+                clk_cnt <= 8'd0;
+                dut_clk <= ~dut_clk;
+            end else begin
+                clk_cnt <= clk_cnt + 1'b1;
+            end
+        end else begin
+            clk_cnt <= 8'd0;
+            dut_clk <= 1'b0;
+        end
+    end
+
+    // Zero-Delay, True-Polarity Edge Strobes
+    wire dut_clk_rising  = (clk_enable && (clk_cnt == (half_div - 1'b1)) && (dut_clk == 1'b0));
+    wire dut_clk_falling = (clk_enable && (clk_cnt == (half_div - 1'b1)) && (dut_clk == 1'b1));
+
+    // Combinational next shift value for single-cycle pipelined RX RAM write
+    wire [31:0] next_rx_shift = {shift_in_reg[30:0], dut_dout};
+
+    // Scan Controller State Machine
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            state         <= ST_IDLE;
+            busy          <= 1'b0;
+            done          <= 1'b0;
+            clk_enable    <= 1'b0;
+            dut_din       <= 1'b0;
+            dut_rst       <= 1'b0;
+            ram_address   <= 6'd0;
+            ram_read      <= 1'b0;
+            ram_read_d    <= 1'b0;
+            ram_write     <= 1'b0;
+            ram_writedata <= 32'd0;
+            tx_bit_cnt    <= 16'd0;
+            rx_bit_cnt    <= 16'd0;
+            word_bit_idx  <= 5'd0;
+            shift_out_reg <= 32'd0;
+            next_word_reg <= 32'd0;
+            shift_in_reg  <= 32'd0;
+            start_d       <= 1'b0;
+        end else begin
+            start_d <= start;
+
+            case (state)
+
+                ST_IDLE: begin
+                    busy        <= 1'b0;
+                    done        <= 1'b0;
+                    clk_enable  <= 1'b0;
+                    dut_din     <= 1'b0;
+                    dut_rst     <= 1'b0;
+                    ram_read    <= 1'b0;
+                    ram_read_d  <= 1'b0;
+                    ram_write   <= 1'b0;
+
+                    if (start && !start_d && (scan_len_m > 16'd0)) begin
+                        busy        <= 1'b1;
+                        dut_rst     <= 1'b1;
+                        ram_address <= 6'd0;
+                        tx_bit_cnt  <= 16'd0;
+                        rx_bit_cnt  <= 16'd0;
+                        ram_read    <= 1'b1;
+                        state       <= ST_RAM_FETCH;
+                    end
+                end
+
+                ST_RAM_FETCH: begin
+                    ram_read <= 1'b0;
+                    state    <= ST_RAM_LATCH;
+                end
+
+                ST_RAM_LATCH: begin
+                    shift_out_reg <= ram_readdata;
+                    dut_din       <= ram_readdata[31];
+                    word_bit_idx  <= 5'd30;
+                    clk_enable    <= 1'b1;
+                    state         <= ST_TX_SHIFT;
+                end
+
+                ST_TX_SHIFT: begin
+                    // 2-stage synchronous RAM pipeline into staging register next_word_reg
+                    if (ram_read) begin
+                        ram_read   <= 1'b0;
+                        ram_read_d <= 1'b1;
+                    end
+                    if (ram_read_d) begin
+                        ram_read_d    <= 1'b0;
+                        next_word_reg <= ram_readdata;
+                    end
+
+                    // Setup Din on falling edge of DUT_CLK; finish cleanly on final falling edge
+                    if (dut_clk_falling) begin
+                        if (tx_bit_cnt >= scan_len_m) begin
+                            clk_enable <= 1'b0;
+                            dut_rst    <= 1'b0;
+                            dut_din    <= 1'b0;
+                            state      <= ST_DONE;
+                        end else begin
+                            dut_din <= shift_out_reg[word_bit_idx];
+
+                            if (word_bit_idx == 5'd1) begin
+                                ram_address <= ram_address + 1'b1;
+                                ram_read    <= 1'b1;
+                            end
+
+                            if (word_bit_idx == 5'd0) begin
+                                shift_out_reg <= ram_read_d ? ram_readdata : next_word_reg;
+                                word_bit_idx  <= 5'd31;
+                            end else begin
+                                word_bit_idx  <= word_bit_idx - 1'b1;
+                            end
+                        end
+                    end
+
+                    // Count transmitted bits on rising edge of DUT_CLK (keep dut_din held for full half-cycle!)
+                    if (dut_clk_rising) begin
+                        tx_bit_cnt <= tx_bit_cnt + 1'b1;
+
+                        if (tx_bit_cnt == (scan_len_m - 1'b1)) begin
+                            ram_read   <= 1'b0;
+                            ram_read_d <= 1'b0;
+                            
+                            if (test_mode) begin
+                                dut_rst      <= 1'b1;
+                                ram_address  <= 6'd0;
+                                word_bit_idx <= 5'd31;
+                                shift_in_reg <= 32'd0;
+                                state        <= ST_RX_SHIFT;
+                            end
+                        end
+                    end
+                end
+
+                ST_RX_SHIFT: begin
+                    // Clear dut_din on falling edge; stop clock cleanly on final falling edge
+                    if (dut_clk_falling) begin
+                        dut_din <= 1'b0;
+                        if (rx_bit_cnt >= scan_len_m) begin
+                            clk_enable <= 1'b0;
+                            dut_rst    <= 1'b0;
+                            state      <= ST_DONE;
+                        end
+                    end
+
+                    // Complete 1-cycle pipelined RAM write while keeping ram_address stable during write
+                    if (ram_write) begin
+                        ram_write <= 1'b0;
+                        if (rx_bit_cnt < scan_len_m) begin
+                            ram_address <= ram_address + 1'b1;
+                        end
+                    end
+                    
+                    // Sample Dout on rising edge of DUT_CLK
+                    if (dut_clk_rising) begin
+                        rx_bit_cnt <= rx_bit_cnt + 1'b1;
+
+                        if ((word_bit_idx == 5'd0) || (rx_bit_cnt == (scan_len_m - 1'b1))) begin
+                            ram_write     <= 1'b1;
+                            ram_writedata <= (next_rx_shift << word_bit_idx);
+                            shift_in_reg  <= 32'd0;
+                            word_bit_idx  <= 5'd31;
+                        end else begin
+                            shift_in_reg <= next_rx_shift;
+                            word_bit_idx <= word_bit_idx - 1'b1;
+                        end
+                    end
+                end
+
+                ST_DONE: begin
+                    dut_din    <= 1'b0;
+                    ram_write  <= 1'b0;
+                    clk_enable <= 1'b0;
+                    dut_rst    <= 1'b0;
+                    busy       <= 1'b0;
+                    done       <= 1'b1;
+                    state      <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule

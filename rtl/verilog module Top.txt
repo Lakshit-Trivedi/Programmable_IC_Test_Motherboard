@@ -1,0 +1,243 @@
+module UniversalTestBoard_Top (
+    input  wire        CLOCK_50,
+    input  wire        RESET_N,
+
+    // Task 1: LDO Output Enable Pins
+    // [0]=EN-1(JP1_31), [1]=EN-2(JP1_33), [2]=EN-3(JP1_27), [3]=EN-4(JP1_35)
+    // [4]=EN-5(JP1_20), [5]=EN-6(JP1_32), [6]=EN-7(JP1_18), [7]=EN-8(JP1_34)
+    output wire [7:0]  LDO_EN,
+
+    // Task 2: SPST Switch Control Pins
+    output wire        SW5_JP1_16,
+    output wire        SW6_JP2_37,
+    output wire        SW7_JP1_14,
+    output wire        SW8_JP2_39,
+
+    // Task 3: AD5263 DP1 Header Pins
+    input  wire        DP1_SDO_JP1_36,
+    output wire        DP1_CLK_JP1_37,
+    output wire        DP1_RST_N_JP1_38,
+    output wire        DP1_SDI_JP1_39,
+    output wire        DP1_CS_N_JP1_40,
+
+    // Task 3: AD5263 DP2 Header Pins
+    output wire        DP2_CLK_JP1_1,
+    output wire        DP2_SDI_JP1_3,
+    input  wire        DP2_SDO_JP1_5,
+    output wire        DP2_CS_N_JP1_7,
+    output wire        DP2_RST_N_JP1_9,
+
+    // Task 3: AD5263 DP3 Header Pins
+    output wire        DP3_RST_N_JP1_2,
+    output wire        DP3_CS_N_JP1_4,
+    input  wire        DP3_SDO_JP1_6,
+    output wire        DP3_SDI_JP1_8,
+    output wire        DP3_CLK_JP1_10,
+
+    // Task 3: AD5263 DP4 Header Pins
+    output wire        DP4_RST_N_JP1_22,
+    output wire        DP4_CS_N_JP1_24,
+    input  wire        DP4_SDO_JP1_25,
+    output wire        DP4_SDI_JP1_26,
+    output wire        DP4_CLK_JP1_28,
+
+    // Task 4: Scan Chain DUT Header Pins
+    output wire        DUT_DIN_JP2_9,
+    output wire        DUT_RST_JP2_7,
+    output wire        DUT_CLK_JP2_3,
+    input  wire        DUT_DOUT_JP2_14
+);
+
+    // =========================================================================
+    // 2-Stage Synchronous Reset Release (Prevents Pushbutton Bounce / Recovery Issues)
+    // =========================================================================
+    reg [1:0] rst_sync_ff;
+    wire      sys_rst_n = rst_sync_ff[1];
+
+    always @(posedge CLOCK_50 or negedge RESET_N) begin
+        if (!RESET_N)
+            rst_sync_ff <= 2'b00;
+        else
+            rst_sync_ff <= {rst_sync_ff[0], 1'b1};
+    end
+
+    // =========================================================================
+    // Internal Wires connecting Platform Designer (Qsys) to Sub-Modules
+    // =========================================================================
+    wire        test_mode_sig;
+    wire [7:0]  freq_div_sig;
+    wire [7:0]  ldo_en_sig;
+    wire [3:0]  spst_sw_sig;
+    wire [31:0] dp1_ch_sig;
+    wire [31:0] dp2_ch_sig;
+    wire [31:0] dp3_ch_sig;
+    wire [31:0] dp4_ch_sig;
+    wire        dp_start_sig;
+    wire        scan_start_sig;
+    wire [7:0]  led_sig;
+    wire [15:0] scan_len_m_sig;
+
+    // Exported Dual-Port RAM (s2) Wires for Hardware Scan Controller
+    wire [5:0]  scan_ram_address;
+    wire        scan_ram_chipselect;
+    wire        scan_ram_clken;
+    wire        scan_ram_read;
+    wire [31:0] scan_ram_readdata;
+    wire        scan_ram_write;
+    wire [31:0] scan_ram_writedata;
+    wire [3:0]  scan_ram_byteenable;
+
+    // Status & SDO Readback Signals from Sub-Modules to Nios II
+    wire        spi_busy;
+    wire        scan_busy;
+    wire        scan_done;
+    wire [31:0] dp1_sdo_data_sig;
+    wire [31:0] dp2_sdo_data_sig;
+    wire [31:0] dp3_sdo_data_sig;
+    wire [31:0] dp4_sdo_data_sig;
+    wire [7:0]  dp1_sdo_addr_sig;
+    wire [7:0]  dp2_sdo_addr_sig;
+    wire [7:0]  dp3_sdo_addr_sig;
+    wire [7:0]  dp4_sdo_addr_sig;
+    wire [15:0] sdo_match_sig;
+
+    wire [7:0]  sys_status_sig  = {5'd0, scan_done, scan_busy, spi_busy};
+    wire [31:0] dp_sdo_addr_sig = {dp4_sdo_addr_sig, dp3_sdo_addr_sig, dp2_sdo_addr_sig, dp1_sdo_addr_sig};
+
+    // =========================================================================
+    // Task 1 & 2: Direct Pin Assignments for LDO and SPST
+    // =========================================================================
+    assign LDO_EN     = ldo_en_sig;
+    assign SW5_JP1_16 = spst_sw_sig[0];
+    assign SW6_JP2_37 = spst_sw_sig[1];
+    assign SW7_JP1_14 = spst_sw_sig[2];
+    assign SW8_JP2_39 = spst_sw_sig[3];
+
+    // =========================================================================
+    // Platform Designer System Instance (u0)
+    // =========================================================================
+    UniversalTestBoard u0 (
+        .clk_clk                  (CLOCK_50),
+        .reset_reset_n            (sys_rst_n),
+
+        // Existing Qsys PIO Outputs
+        .ldo_en_export            (ldo_en_sig),
+        .led_export               (led_sig),
+        .test_mode_export         (test_mode_sig),
+        .freq_div_export          (freq_div_sig),
+        .spst_sw_export           (spst_sw_sig),
+        .dp1_ch_export            (dp1_ch_sig),
+        .dp2_ch_export            (dp2_ch_sig),
+        .dp3_ch_export            (dp3_ch_sig),
+        .dp4_ch_export            (dp4_ch_sig),
+        .scan_start_export        (scan_start_sig),
+        .scan_len_m_export_export (scan_len_m_sig),
+
+        // New Qsys PIOs for AD5263 Start, Status & 16-Channel SDO Readback
+        .dp_start_export          (dp_start_sig),
+        .sys_status_export        (sys_status_sig),
+        .sdo_match_export         (sdo_match_sig),
+        .dp1_sdo_data_export      (dp1_sdo_data_sig),
+        .dp2_sdo_data_export      (dp2_sdo_data_sig),
+        .dp3_sdo_data_export      (dp3_sdo_data_sig),
+        .dp4_sdo_data_export      (dp4_sdo_data_sig),
+        .dp_sdo_addr_export       (dp_sdo_addr_sig),
+
+        // Exported Dual-Port On-Chip RAM Interface (s2)
+        .scan_chain_s2_address    (scan_ram_address),
+        .scan_chain_s2_chipselect (scan_ram_chipselect),
+        .scan_chain_s2_clken      (scan_ram_clken),
+        .scan_chain_s2_write      (scan_ram_write),
+        .scan_chain_s2_readdata   (scan_ram_readdata),
+        .scan_chain_s2_writedata  (scan_ram_writedata),
+        .scan_chain_s2_byteenable (scan_ram_byteenable)
+    );
+
+    // =========================================================================
+    // Task 3: AD5263 SPI Master Controller Module (Option-1 SDO Write & Verify)
+    // =========================================================================
+    ad5263_spi_master u_ad5263 (
+        .clk             (CLOCK_50),
+        .reset_n         (sys_rst_n),
+        .start           (dp_start_sig),
+
+        .dp1_ch_data     (dp1_ch_sig),
+        .dp2_ch_data     (dp2_ch_sig),
+        .dp3_ch_data     (dp3_ch_sig),
+        .dp4_ch_data     (dp4_ch_sig),
+
+        // DP1 Header Pin Connections
+        .dp1_clk         (DP1_CLK_JP1_37),
+        .dp1_sdi         (DP1_SDI_JP1_39),
+        .dp1_sdo         (DP1_SDO_JP1_36),
+        .dp1_cs_n        (DP1_CS_N_JP1_40),
+        .dp1_rst_n       (DP1_RST_N_JP1_38),
+
+        // DP2 Header Pin Connections
+        .dp2_clk         (DP2_CLK_JP1_1),
+        .dp2_sdi         (DP2_SDI_JP1_3),
+        .dp2_sdo         (DP2_SDO_JP1_5),
+        .dp2_cs_n        (DP2_CS_N_JP1_7),
+        .dp2_rst_n       (DP2_RST_N_JP1_9),
+
+        // DP3 Header Pin Connections
+        .dp3_clk         (DP3_CLK_JP1_10),
+        .dp3_sdi         (DP3_SDI_JP1_8),
+        .dp3_sdo         (DP3_SDO_JP1_6),
+        .dp3_cs_n        (DP3_CS_N_JP1_4),
+        .dp3_rst_n       (DP3_RST_N_JP1_2),
+
+        // DP4 Header Pin Connections
+        .dp4_clk         (DP4_CLK_JP1_28),
+        .dp4_sdi         (DP4_SDI_JP1_26),
+        .dp4_sdo         (DP4_SDO_JP1_25),
+        .dp4_cs_n        (DP4_CS_N_JP1_24),
+        .dp4_rst_n       (DP4_RST_N_JP1_22),
+
+        // Status & 16-Channel SDO Readback Outputs
+        .busy            (spi_busy),
+        .dp1_sdo_ch_data (dp1_sdo_data_sig),
+        .dp2_sdo_ch_data (dp2_sdo_data_sig),
+        .dp3_sdo_ch_data (dp3_sdo_data_sig),
+        .dp4_sdo_ch_data (dp4_sdo_data_sig),
+        .dp1_sdo_addr    (dp1_sdo_addr_sig),
+        .dp2_sdo_addr    (dp2_sdo_addr_sig),
+        .dp3_sdo_addr    (dp3_sdo_addr_sig),
+        .dp4_sdo_addr    (dp4_sdo_addr_sig),
+        .sdo_match       (sdo_match_sig)
+    );
+
+    // =========================================================================
+    // Task 4: Scan Chain Hardware State Machine
+    // =========================================================================
+    scan_chain_controller u_scan_chain (
+        .clk            (CLOCK_50),
+        .reset_n        (sys_rst_n),
+
+        // Parameter inputs from PIOs
+        .start          (scan_start_sig),
+        .test_mode      (test_mode_sig),
+        .freq_div       (freq_div_sig),
+        .scan_len_m     (scan_len_m_sig),
+
+        // Physical DUT Pins
+        .dut_din        (DUT_DIN_JP2_9),
+        .dut_rst        (DUT_RST_JP2_7),
+        .dut_clk        (DUT_CLK_JP2_3),
+        .dut_dout       (DUT_DOUT_JP2_14),
+
+        // Avalon-MM Dual-Port RAM s2 Connections
+        .ram_address    (scan_ram_address),
+        .ram_chipselect (scan_ram_chipselect),
+        .ram_clken      (scan_ram_clken),
+        .ram_read       (scan_ram_read),
+        .ram_readdata   (scan_ram_readdata),
+        .ram_write      (scan_ram_write),
+        .ram_writedata  (scan_ram_writedata),
+        .ram_byteenable (scan_ram_byteenable),
+
+        .busy           (scan_busy),
+        .done           (scan_done)
+    );
+
+endmodule

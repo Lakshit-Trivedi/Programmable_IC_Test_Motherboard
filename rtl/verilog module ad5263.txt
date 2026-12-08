@@ -1,0 +1,406 @@
+module ad5263_spi_master (
+    input  wire        clk,             // 50 MHz System Clock
+    input  wire        reset_n,         // Active-Low System Reset
+    input  wire        start,           // Trigger pulse/level from PIO (rising-edge triggered)
+
+    // Packed 32-bit inputs from Platform Designer PIOs
+    input  wire [31:0] dp1_ch_data,     // [31:24]=CH4, [23:16]=CH3, [15:8]=CH2, [7:0]=CH1
+    input  wire [31:0] dp2_ch_data,
+    input  wire [31:0] dp3_ch_data,
+    input  wire [31:0] dp4_ch_data,
+
+    // Hardware SPI & Reset GPIO Lines for DP1-DP4
+    output reg         dp1_clk,
+    output reg         dp1_sdi,
+    input  wire        dp1_sdo,         // Open-drain SDO from AD5263 DP1 (JP1_36)
+    output reg         dp1_cs_n,
+    output wire        dp1_rst_n,       // Active-low RES_N held HIGH (1'b1) for normal operation (JP1_38)
+
+    output reg         dp2_clk,
+    output reg         dp2_sdi,
+    input  wire        dp2_sdo,         // Open-drain SDO from AD5263 DP2 (JP1_5)
+    output reg         dp2_cs_n,
+    output wire        dp2_rst_n,       // Active-low RES_N held HIGH (1'b1) for normal operation (JP1_9)
+
+    output reg         dp3_clk,
+    output reg         dp3_sdi,
+    input  wire        dp3_sdo,         // Open-drain SDO from AD5263 DP3 (JP1_6)
+    output reg         dp3_cs_n,
+    output wire        dp3_rst_n,       // Active-low RES_N held HIGH (1'b1) for normal operation (JP1_2)
+
+    output reg         dp4_clk,
+    output reg         dp4_sdi,
+    input  wire        dp4_sdo,         // Open-drain SDO from AD5263 DP4 (JP1_25)
+    output reg         dp4_cs_n,
+    output wire        dp4_rst_n,       // Active-low RES_N held HIGH (1'b1) for normal operation (JP1_22)
+
+    // Status & 16-Channel SDO Readback Outputs to Nios II PIOs
+    output reg         busy,            // High while 16-channel write + SDO verify is in progress
+    output reg  [31:0] dp1_sdo_ch_data, // Captured 8-bit data readback for DP1 [CH4, CH3, CH2, CH1]
+    output reg  [31:0] dp2_sdo_ch_data, // Captured 8-bit data readback for DP2 [CH4, CH3, CH2, CH1]
+    output reg  [31:0] dp3_sdo_ch_data, // Captured 8-bit data readback for DP3 [CH4, CH3, CH2, CH1]
+    output reg  [31:0] dp4_sdo_ch_data, // Captured 8-bit data readback for DP4 [CH4, CH3, CH2, CH1]
+    output reg  [7:0]  dp1_sdo_addr,    // Captured 2-bit address readback for DP1 {CH4_A, CH3_A, CH2_A, CH1_A} (Expected 8'hE4)
+    output reg  [7:0]  dp2_sdo_addr,    // Captured 2-bit address readback for DP2 {CH4_A, CH3_A, CH2_A, CH1_A} (Expected 8'hE4)
+    output reg  [7:0]  dp3_sdo_addr,    // Captured 2-bit address readback for DP3 {CH4_A, CH3_A, CH2_A, CH1_A} (Expected 8'hE4)
+    output reg  [7:0]  dp4_sdo_addr,    // Captured 2-bit address readback for DP4 {CH4_A, CH3_A, CH2_A, CH1_A} (Expected 8'hE4)
+    output reg  [15:0] sdo_match        // Per-channel 10-bit SDO verify pass flags (16'hFFFF = all 16 channels verified)
+);
+
+    // Timing Parameters (@ 50 MHz system clock, 20 ns period)
+    // Half-period = 5 cycles (100 ns) -> 5.0 MHz SPI CLK (AD5263 max f_CLK = 25 MHz)
+    // CS high hold = 1 (ST_CS_HIGH) + 3 (ST_NEXT_CH) = 4 cycles = 80 ns (AD5263 min t_CSW = 20 ns)
+    localparam [3:0] HALF_CLK_CYCLES = 4'd5;
+    localparam [7:0] CSW_WAIT_CYCLES = 8'd2;
+
+    // FSM States
+    localparam [2:0] ST_IDLE       = 3'd0;
+    localparam [2:0] ST_CS_LOW     = 3'd1;
+    localparam [2:0] ST_SHIFT_CLK0 = 3'd2;
+    localparam [2:0] ST_SHIFT_CLK1 = 3'd3;
+    localparam [2:0] ST_CS_HIGH    = 3'd4;
+    localparam [2:0] ST_NEXT_CH    = 3'd5;
+    localparam [2:0] ST_DONE       = 3'd6;
+
+    // Hold active-low RES_N pins logic HIGH (1'b1) for normal AD5263 operation
+    assign dp1_rst_n = 1'b1;
+    assign dp2_rst_n = 1'b1;
+    assign dp3_rst_n = 1'b1;
+    assign dp4_rst_n = 1'b1;
+
+    reg [2:0]  state;
+    reg [3:0]  clk_div_cnt;     // Clock divider counter (50 MHz -> 5 MHz)
+    reg [1:0]  dp_idx;          // Active DP index: 0=DP1, 1=DP2, 2=DP3, 3=DP4
+    reg [1:0]  ch_idx;          // Active Channel: 0=CH1, 1=CH2, 2=CH3, 3=CH4
+    reg        verify_pass;     // 0 = First write (loads RDAC), 1 = Second identical write + SDO readback capture
+    reg [3:0]  bit_cnt;         // 0 to 9 (10 bits per SPI word)
+    reg [9:0]  shift_reg;       // Holds 10-bit frame: {A1, A0, D7..D0}
+    reg [9:0]  sdo_shift_reg;   // Captures 10-bit SDO word across CLK rising edges #1..#10
+    reg [7:0]  t_csw_cnt;       // Counter for CS high pulse width delay
+    reg        start_d;         // Delayed start for rising-edge detection
+
+    // Shadow registers to snapshot PIO data atomically at start of transfer
+    reg [31:0] dp1_latched;
+    reg [31:0] dp2_latched;
+    reg [31:0] dp3_latched;
+    reg [31:0] dp4_latched;
+
+    // 2-Stage Metastability Synchronizers for Asynchronous GPIO SDO Inputs
+    reg [3:0] sdo_sync1;
+    reg [3:0] sdo_sync2;
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            sdo_sync1 <= 4'b1111;
+            sdo_sync2 <= 4'b1111;
+        end else begin
+            sdo_sync1 <= {dp4_sdo, dp3_sdo, dp2_sdo, dp1_sdo};
+            sdo_sync2 <= sdo_sync1;
+        end
+    end
+
+    // Select synchronized SDO bit for currently active DP
+    reg active_sdo;
+    always @(*) begin
+        case (dp_idx)
+            2'd0:    active_sdo = sdo_sync2[0];
+            2'd1:    active_sdo = sdo_sync2[1];
+            2'd2:    active_sdo = sdo_sync2[2];
+            2'd3:    active_sdo = sdo_sync2[3];
+            default: active_sdo = 1'b1;
+        endcase
+    end
+
+    // Multiplexer: Extract current 8-bit channel code from latched shadow registers
+    reg [7:0] current_rdac_code;
+    always @(*) begin
+        case (dp_idx)
+            2'd0: begin
+                case (ch_idx)
+                    2'd0:    current_rdac_code = dp1_latched[7:0];
+                    2'd1:    current_rdac_code = dp1_latched[15:8];
+                    2'd2:    current_rdac_code = dp1_latched[23:16];
+                    2'd3:    current_rdac_code = dp1_latched[31:24];
+                    default: current_rdac_code = 8'd0;
+                endcase
+            end
+            2'd1: begin
+                case (ch_idx)
+                    2'd0:    current_rdac_code = dp2_latched[7:0];
+                    2'd1:    current_rdac_code = dp2_latched[15:8];
+                    2'd2:    current_rdac_code = dp2_latched[23:16];
+                    2'd3:    current_rdac_code = dp2_latched[31:24];
+                    default: current_rdac_code = 8'd0;
+                endcase
+            end
+            2'd2: begin
+                case (ch_idx)
+                    2'd0:    current_rdac_code = dp3_latched[7:0];
+                    2'd1:    current_rdac_code = dp3_latched[15:8];
+                    2'd2:    current_rdac_code = dp3_latched[23:16];
+                    2'd3:    current_rdac_code = dp3_latched[31:24];
+                    default: current_rdac_code = 8'd0;
+                endcase
+            end
+            2'd3: begin
+                case (ch_idx)
+                    2'd0:    current_rdac_code = dp4_latched[7:0];
+                    2'd1:    current_rdac_code = dp4_latched[15:8];
+                    2'd2:    current_rdac_code = dp4_latched[23:16];
+                    2'd3:    current_rdac_code = dp4_latched[31:24];
+                    default: current_rdac_code = 8'd0;
+                endcase
+            end
+            default: current_rdac_code = 8'd0;
+        endcase
+    end
+
+    wire [9:0] expected_word = {ch_idx, current_rdac_code};
+    wire [3:0] flat_ch_idx   = {dp_idx, ch_idx};
+
+    // Master SPI Controller State Machine (Option 1: Per-Channel Write-Then-Verify via SDO)
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            state           <= ST_IDLE;
+            clk_div_cnt     <= 4'd0;
+            dp_idx          <= 2'd0;
+            ch_idx          <= 2'd0;
+            verify_pass     <= 1'b0;
+            bit_cnt         <= 4'd0;
+            shift_reg       <= 10'd0;
+            sdo_shift_reg   <= 10'd0;
+            t_csw_cnt       <= 8'd0;
+            start_d         <= 1'b0;
+            busy            <= 1'b0;
+
+            dp1_latched     <= 32'd0;
+            dp2_latched     <= 32'd0;
+            dp3_latched     <= 32'd0;
+            dp4_latched     <= 32'd0;
+
+            dp1_sdo_ch_data <= 32'd0;
+            dp2_sdo_ch_data <= 32'd0;
+            dp3_sdo_ch_data <= 32'd0;
+            dp4_sdo_ch_data <= 32'd0;
+            dp1_sdo_addr    <= 8'd0;
+            dp2_sdo_addr    <= 8'd0;
+            dp3_sdo_addr    <= 8'd0;
+            dp4_sdo_addr    <= 8'd0;
+            sdo_match       <= 16'd0;
+
+            dp1_clk  <= 1'b0; dp1_sdi <= 1'b0; dp1_cs_n <= 1'b1;
+            dp2_clk  <= 1'b0; dp2_sdi <= 1'b0; dp2_cs_n <= 1'b1;
+            dp3_clk  <= 1'b0; dp3_sdi <= 1'b0; dp3_cs_n <= 1'b1;
+            dp4_clk  <= 1'b0; dp4_sdi <= 1'b0; dp4_cs_n <= 1'b1;
+        end else begin
+            start_d <= start;
+
+            case (state)
+
+                ST_IDLE: begin
+                    busy        <= 1'b0;
+                    clk_div_cnt <= 4'd0;
+                    dp1_cs_n    <= 1'b1; dp2_cs_n <= 1'b1;
+                    dp3_cs_n    <= 1'b1; dp4_cs_n <= 1'b1;
+                    dp1_clk     <= 1'b0; dp2_clk  <= 1'b0;
+                    dp3_clk     <= 1'b0; dp4_clk  <= 1'b0;
+                    dp1_sdi     <= 1'b0; dp2_sdi  <= 1'b0;
+                    dp3_sdi     <= 1'b0; dp4_sdi  <= 1'b0;
+
+                    if (start && !start_d) begin
+                        busy            <= 1'b1;
+                        dp_idx          <= 2'd0;
+                        ch_idx          <= 2'd0;
+                        verify_pass     <= 1'b0;
+                        dp1_latched     <= dp1_ch_data;
+                        dp2_latched     <= dp2_ch_data;
+                        dp3_latched     <= dp3_ch_data;
+                        dp4_latched     <= dp4_ch_data;
+                        dp1_sdo_ch_data <= 32'd0;
+                        dp2_sdo_ch_data <= 32'd0;
+                        dp3_sdo_ch_data <= 32'd0;
+                        dp4_sdo_ch_data <= 32'd0;
+                        dp1_sdo_addr    <= 8'd0;
+                        dp2_sdo_addr    <= 8'd0;
+                        dp3_sdo_addr    <= 8'd0;
+                        dp4_sdo_addr    <= 8'd0;
+                        sdo_match       <= 16'd0;
+                        state           <= ST_CS_LOW;
+                    end
+                end
+
+                ST_CS_LOW: begin
+                    // Load 10-bit word: {Address[1:0], Data[7:0]}
+                    shift_reg     <= expected_word;
+                    sdo_shift_reg <= 10'd0;
+                    bit_cnt       <= 4'd0;
+                    clk_div_cnt   <= 4'd0;
+
+                    // Assert CS LOW and output MSB (bit 9 = A1) to SDI pin
+                    case (dp_idx)
+                        2'd0: begin dp1_cs_n <= 1'b0; dp1_sdi <= ch_idx[1]; end
+                        2'd1: begin dp2_cs_n <= 1'b0; dp2_sdi <= ch_idx[1]; end
+                        2'd2: begin dp3_cs_n <= 1'b0; dp3_sdi <= ch_idx[1]; end
+                        2'd3: begin dp4_cs_n <= 1'b0; dp4_sdi <= ch_idx[1]; end
+                        default: ;
+                    endcase
+
+                    state <= ST_SHIFT_CLK0;
+                end
+
+                ST_SHIFT_CLK0: begin
+                    // Low phase of 5 MHz clock (100 ns = 5 cycles of 50 MHz)
+                    if (clk_div_cnt == (HALF_CLK_CYCLES - 1'b1)) begin
+                        clk_div_cnt <= 4'd0;
+
+                        // Driving SPI CLK HIGH (Rising edge clocks in SDI)
+                        case (dp_idx)
+                            2'd0: dp1_clk <= 1'b1;
+                            2'd1: dp2_clk <= 1'b1;
+                            2'd2: dp3_clk <= 1'b1;
+                            2'd3: dp4_clk <= 1'b1;
+                            default: ;
+                        endcase
+
+                        // Sample all 10 bits of previous serial register word across CLK rising edges #1..#10
+                        sdo_shift_reg <= {sdo_shift_reg[8:0], active_sdo};
+
+                        state <= ST_SHIFT_CLK1;
+                    end else begin
+                        clk_div_cnt <= clk_div_cnt + 1'b1;
+                    end
+                end
+
+                ST_SHIFT_CLK1: begin
+                    // High phase of 5 MHz clock
+                    if (clk_div_cnt == (HALF_CLK_CYCLES - 1'b1)) begin
+                        clk_div_cnt <= 4'd0;
+
+                        // Driving SPI CLK LOW (AD5263 shifts next SDO bit out on negative CLK edge)
+                        case (dp_idx)
+                            2'd0: dp1_clk <= 1'b0;
+                            2'd1: dp2_clk <= 1'b0;
+                            2'd2: dp3_clk <= 1'b0;
+                            2'd3: dp4_clk <= 1'b0;
+                            default: ;
+                        endcase
+
+                        if (bit_cnt == 4'd9) begin
+                            // All 10 bits transmitted for this frame
+                            state <= ST_CS_HIGH;
+                        end else begin
+                            // Shift next MSB bit out on falling edge
+                            bit_cnt   <= bit_cnt + 1'b1;
+                            shift_reg <= {shift_reg[8:0], 1'b0};
+
+                            case (dp_idx)
+                                2'd0: dp1_sdi <= shift_reg[8];
+                                2'd1: dp2_sdi <= shift_reg[8];
+                                2'd2: dp3_sdi <= shift_reg[8];
+                                2'd3: dp4_sdi <= shift_reg[8];
+                                default: ;
+                            endcase
+
+                            state <= ST_SHIFT_CLK0;
+                        end
+                    end else begin
+                        clk_div_cnt <= clk_div_cnt + 1'b1;
+                    end
+                end
+
+                ST_CS_HIGH: begin
+                    // De-assert CS HIGH to latch 10-bit word into RDAC register and park SDI low
+                    dp1_cs_n  <= 1'b1; dp2_cs_n <= 1'b1;
+                    dp3_cs_n  <= 1'b1; dp4_cs_n <= 1'b1;
+                    dp1_sdi   <= 1'b0; dp2_sdi  <= 1'b0;
+                    dp3_sdi   <= 1'b0; dp4_sdi  <= 1'b0;
+                    t_csw_cnt <= 8'd0;
+
+                    // On Pass 1 (verify_pass == 1), store the 10-bit SDO readback word
+                    if (verify_pass) begin
+                        if (sdo_shift_reg == expected_word) begin
+                            sdo_match[flat_ch_idx] <= 1'b1;
+                        end
+
+                        case (dp_idx)
+                            2'd0: begin
+                                case (ch_idx)
+                                    2'd0: begin dp1_sdo_ch_data[7:0]   <= sdo_shift_reg[7:0]; dp1_sdo_addr[1:0] <= sdo_shift_reg[9:8]; end
+                                    2'd1: begin dp1_sdo_ch_data[15:8]  <= sdo_shift_reg[7:0]; dp1_sdo_addr[3:2] <= sdo_shift_reg[9:8]; end
+                                    2'd2: begin dp1_sdo_ch_data[23:16] <= sdo_shift_reg[7:0]; dp1_sdo_addr[5:4] <= sdo_shift_reg[9:8]; end
+                                    2'd3: begin dp1_sdo_ch_data[31:24] <= sdo_shift_reg[7:0]; dp1_sdo_addr[7:6] <= sdo_shift_reg[9:8]; end
+                                    default: ;
+                                endcase
+                            end
+                            2'd1: begin
+                                case (ch_idx)
+                                    2'd0: begin dp2_sdo_ch_data[7:0]   <= sdo_shift_reg[7:0]; dp2_sdo_addr[1:0] <= sdo_shift_reg[9:8]; end
+                                    2'd1: begin dp2_sdo_ch_data[15:8]  <= sdo_shift_reg[7:0]; dp2_sdo_addr[3:2] <= sdo_shift_reg[9:8]; end
+                                    2'd2: begin dp2_sdo_ch_data[23:16] <= sdo_shift_reg[7:0]; dp2_sdo_addr[5:4] <= sdo_shift_reg[9:8]; end
+                                    2'd3: begin dp2_sdo_ch_data[31:24] <= sdo_shift_reg[7:0]; dp2_sdo_addr[7:6] <= sdo_shift_reg[9:8]; end
+                                    default: ;
+                                endcase
+                            end
+                            2'd2: begin
+                                case (ch_idx)
+                                    2'd0: begin dp3_sdo_ch_data[7:0]   <= sdo_shift_reg[7:0]; dp3_sdo_addr[1:0] <= sdo_shift_reg[9:8]; end
+                                    2'd1: begin dp3_sdo_ch_data[15:8]  <= sdo_shift_reg[7:0]; dp3_sdo_addr[3:2] <= sdo_shift_reg[9:8]; end
+                                    2'd2: begin dp3_sdo_ch_data[23:16] <= sdo_shift_reg[7:0]; dp3_sdo_addr[5:4] <= sdo_shift_reg[9:8]; end
+                                    2'd3: begin dp3_sdo_ch_data[31:24] <= sdo_shift_reg[7:0]; dp3_sdo_addr[7:6] <= sdo_shift_reg[9:8]; end
+                                    default: ;
+                                endcase
+                            end
+                            2'd3: begin
+                                case (ch_idx)
+                                    2'd0: begin dp4_sdo_ch_data[7:0]   <= sdo_shift_reg[7:0]; dp4_sdo_addr[1:0] <= sdo_shift_reg[9:8]; end
+                                    2'd1: begin dp4_sdo_ch_data[15:8]  <= sdo_shift_reg[7:0]; dp4_sdo_addr[3:2] <= sdo_shift_reg[9:8]; end
+                                    2'd2: begin dp4_sdo_ch_data[23:16] <= sdo_shift_reg[7:0]; dp4_sdo_addr[5:4] <= sdo_shift_reg[9:8]; end
+                                    2'd3: begin dp4_sdo_ch_data[31:24] <= sdo_shift_reg[7:0]; dp4_sdo_addr[7:6] <= sdo_shift_reg[9:8]; end
+                                    default: ;
+                                endcase
+                            end
+                            default: ;
+                        endcase
+                    end
+
+                    state <= ST_NEXT_CH;
+                end
+
+                ST_NEXT_CH: begin
+                    // Enforce CS High hold pulse width (total CS high = 4 cycles @ 50 MHz = 80 ns >= 20 ns t_CSW)
+                    if (t_csw_cnt == CSW_WAIT_CYCLES) begin
+                        if (!verify_pass) begin
+                            // Repeat identical 10-bit frame for the same (dp_idx, ch_idx) to shift out & verify SDO
+                            verify_pass <= 1'b1;
+                            state       <= ST_CS_LOW;
+                        end else begin
+                            verify_pass <= 1'b0;
+                            if (ch_idx == 2'd3) begin
+                                ch_idx <= 2'd0;
+                                if (dp_idx == 2'd3) begin
+                                    state <= ST_DONE;
+                                end else begin
+                                    dp_idx <= dp_idx + 1'b1;
+                                    state  <= ST_CS_LOW;
+                                end
+                            end else begin
+                                ch_idx <= ch_idx + 1'b1;
+                                state  <= ST_CS_LOW;
+                            end
+                        end
+                    end else begin
+                        t_csw_cnt <= t_csw_cnt + 1'b1;
+                    end
+                end
+
+                ST_DONE: begin
+                    busy  <= 1'b0;
+                    state <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule
