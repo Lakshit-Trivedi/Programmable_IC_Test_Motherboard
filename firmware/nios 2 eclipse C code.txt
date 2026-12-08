@@ -1,0 +1,495 @@
+#include "system.h"
+#include "io.h"
+#include <stdint.h>
+#include <alt_types.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+#define BUF_SIZE     2048
+#define MAX_SCAN_HEX 512
+#define POLL_TIMEOUT 50000  // 50,000 * 100 us = 5.0 s safety timeout
+
+// ============================================================================
+// Qsys Base Address Aliases (Compatible with *_PIO_BASE or *_BASE naming)
+// ============================================================================
+#if defined(LDO_EN_PIO_BASE)
+  #define LDO_EN_ADDR        LDO_EN_PIO_BASE
+#elif defined(LDO_EN_BASE)
+  #define LDO_EN_ADDR        LDO_EN_BASE
+#endif
+
+#if defined(SPST_SW_PIO_BASE)
+  #define SPST_SW_ADDR       SPST_SW_PIO_BASE
+#elif defined(SPST_SW_BASE)
+  #define SPST_SW_ADDR       SPST_SW_BASE
+#endif
+
+#if defined(LED_PIO_BASE)
+  #define LED_ADDR           LED_PIO_BASE
+#elif defined(LED_BASE)
+  #define LED_ADDR           LED_BASE
+#endif
+
+#if defined(DP1_CH_PIO_BASE)
+  #define DP1_CH_ADDR        DP1_CH_PIO_BASE
+  #define DP2_CH_ADDR        DP2_CH_PIO_BASE
+  #define DP3_CH_ADDR        DP3_CH_PIO_BASE
+  #define DP4_CH_ADDR        DP4_CH_PIO_BASE
+#elif defined(DP1_CH_BASE)
+  #define DP1_CH_ADDR        DP1_CH_BASE
+  #define DP2_CH_ADDR        DP2_CH_BASE
+  #define DP3_CH_ADDR        DP3_CH_BASE
+  #define DP4_CH_ADDR        DP4_CH_BASE
+#endif
+
+#if defined(DP_START_PIO_BASE)
+  #define DP_START_ADDR      DP_START_PIO_BASE
+#elif defined(DP_START_BASE)
+  #define DP_START_ADDR      DP_START_BASE
+#endif
+
+#if defined(SYS_STATUS_PIO_BASE)
+  #define SYS_STATUS_ADDR    SYS_STATUS_PIO_BASE
+#elif defined(SYS_STATUS_BASE)
+  #define SYS_STATUS_ADDR    SYS_STATUS_BASE
+#endif
+
+#if defined(DP1_SDO_DATA_PIO_BASE)
+  #define DP1_SDO_DATA_ADDR  DP1_SDO_DATA_PIO_BASE
+  #define DP2_SDO_DATA_ADDR  DP2_SDO_DATA_PIO_BASE
+  #define DP3_SDO_DATA_ADDR  DP3_SDO_DATA_PIO_BASE
+  #define DP4_SDO_DATA_ADDR  DP4_SDO_DATA_PIO_BASE
+#elif defined(DP1_SDO_DATA_BASE)
+  #define DP1_SDO_DATA_ADDR  DP1_SDO_DATA_BASE
+  #define DP2_SDO_DATA_ADDR  DP2_SDO_DATA_BASE
+  #define DP3_SDO_DATA_ADDR  DP3_SDO_DATA_BASE
+  #define DP4_SDO_DATA_ADDR  DP4_SDO_DATA_BASE
+#endif
+
+#if defined(DP_SDO_ADDR_PIO_BASE)
+  #define DP_SDO_ADDR_REG    DP_SDO_ADDR_PIO_BASE
+#elif defined(DP_SDO_ADDR_BASE)
+  #define DP_SDO_ADDR_REG    DP_SDO_ADDR_BASE
+#endif
+
+#if defined(SDO_MATCH_PIO_BASE)
+  #define SDO_MATCH_ADDR     SDO_MATCH_PIO_BASE
+#elif defined(SDO_MATCH_BASE)
+  #define SDO_MATCH_ADDR     SDO_MATCH_BASE
+#endif
+
+#if defined(TEST_MODE_PIO_BASE)
+  #define TEST_MODE_ADDR     TEST_MODE_PIO_BASE
+#elif defined(TEST_MODE_BASE)
+  #define TEST_MODE_ADDR     TEST_MODE_BASE
+#endif
+
+#if defined(FREQ_DIV_PIO_BASE)
+  #define FREQ_DIV_ADDR      FREQ_DIV_PIO_BASE
+#elif defined(FREQ_DIV_BASE)
+  #define FREQ_DIV_ADDR      FREQ_DIV_BASE
+#endif
+
+#if defined(SCAN_LEN_M_EXPORT_BASE)
+  #define SCAN_LEN_M_ADDR    SCAN_LEN_M_EXPORT_BASE
+#elif defined(SCAN_LEN_M_PIO_BASE)
+  #define SCAN_LEN_M_ADDR    SCAN_LEN_M_PIO_BASE
+#elif defined(SCAN_LEN_M_BASE)
+  #define SCAN_LEN_M_ADDR    SCAN_LEN_M_BASE
+#endif
+
+#if defined(SCAN_START_PIO_BASE)
+  #define SCAN_START_ADDR    SCAN_START_PIO_BASE
+#elif defined(SCAN_START_BASE)
+  #define SCAN_START_ADDR    SCAN_START_BASE
+#endif
+
+#if defined(SCAN_CHAIN_RAM_BASE)
+  #define SCAN_RAM_ADDR      SCAN_CHAIN_RAM_BASE
+#elif defined(SCAN_CHAIN_BASE)
+  #define SCAN_RAM_ADDR      SCAN_CHAIN_BASE
+#endif
+
+// ============================================================================
+// Data Structures & Helpers
+// ============================================================================
+typedef struct {
+    char test[2];                // 1 Hex digit (0 or 1) + null
+    char freq[3];                // 2 Hex digits + null
+    char ldo[3];                 // 2 Hex digits + null
+    char spst[2];                // 1 Hex digit + null
+    char scan_len[8];            // Decimal binary bit length + null
+
+    // 16 AD5263 Channels (4 DPs x 4 Channels each)
+    char dp1_ch[4][4];
+    char dp2_ch[4][4];
+    char dp3_ch[4][4];
+    char dp4_ch[4][4];
+
+    char scan[MAX_SCAN_HEX + 1]; // Hex string + null
+} ParsedConfigHex;
+
+static ParsedConfigHex cfg_hex;
+
+static int extract_json_value(const char *json, const char *key, char *out_val, int max_len)
+{
+    char search_key[64];
+    snprintf(search_key, sizeof(search_key), "\"%s\":\"", key);
+
+    char *start = strstr(json, search_key);
+    if (!start) return 0;
+
+    start += strlen(search_key);
+    char *end = strchr(start, '"');
+    if (!end) return 0;
+
+    int len = (int)(end - start);
+    if (len >= max_len) len = max_len - 1;
+
+    strncpy(out_val, start, len);
+    out_val[len] = '\0';
+    return 1;
+}
+
+// Reverse lowest `width` bits (aligns Python MSB-first LDO/SPST masks with Verilog LSB-first ports)
+static uint8_t reverse_bits(uint8_t val, int width)
+{
+    uint8_t rev = 0;
+    for (int i = 0; i < width; i++) {
+        if (val & (1U << i)) {
+            rev |= (1U << (width - 1 - i));
+        }
+    }
+    return rev;
+}
+
+static void byte_to_bin_str(uint8_t val, char out[9])
+{
+    for (int i = 0; i < 8; i++) {
+        out[i] = (val & (1U << (7 - i))) ? '1' : '0';
+    }
+    out[8] = '\0';
+}
+
+// Integer-only back-calculation of LDO voltage in mV from RDAC code
+static uint32_t calc_vps_mv(uint8_t code)
+{
+    uint32_t rwb_ohms = ((uint32_t)code * 50000UL) / 256UL + 120UL;
+    return 800UL + (rwb_ohms / 15UL);
+}
+
+static uint32_t calc_vb_mv(uint8_t code)
+{
+    uint32_t rwb_ohms = ((uint32_t)code * 50000UL) / 256UL + 120UL;
+    return (808UL * rwb_ohms) / 50000UL;
+}
+
+static void print_dp_sdo_line(int dp_num, uint32_t sdo_packed)
+{
+    char b0[9], b1[9], b2[9], b3[9];
+    uint8_t ch1 = (uint8_t)(sdo_packed & 0xFF);
+    uint8_t ch2 = (uint8_t)((sdo_packed >> 8) & 0xFF);
+    uint8_t ch3 = (uint8_t)((sdo_packed >> 16) & 0xFF);
+    uint8_t ch4 = (uint8_t)((sdo_packed >> 24) & 0xFF);
+
+    byte_to_bin_str(ch1, b0);
+    byte_to_bin_str(ch2, b1);
+    byte_to_bin_str(ch3, b2);
+    byte_to_bin_str(ch4, b3);
+
+    printf("DP%d: CH1: 0x%02X (%s), CH2: 0x%02X (%s), CH3: 0x%02X (%s), CH4: 0x%02X (%s)\n",
+           dp_num, ch1, b0, ch2, b1, ch3, b2, ch4, b3);
+}
+
+void parse_and_execute_hex_json(char *json_str)
+{
+    memset(&cfg_hex, 0, sizeof(ParsedConfigHex));
+
+    // 1. Parse JSON Control Parameters
+    extract_json_value(json_str, "test",     cfg_hex.test,     sizeof(cfg_hex.test));
+    extract_json_value(json_str, "freq",     cfg_hex.freq,     sizeof(cfg_hex.freq));
+    extract_json_value(json_str, "ldo",      cfg_hex.ldo,      sizeof(cfg_hex.ldo));
+    extract_json_value(json_str, "spst",     cfg_hex.spst,     sizeof(cfg_hex.spst));
+    extract_json_value(json_str, "scan_len", cfg_hex.scan_len, sizeof(cfg_hex.scan_len));
+    extract_json_value(json_str, "scan",     cfg_hex.scan,     sizeof(cfg_hex.scan));
+
+    // Parse AD5263 DP1 - DP4 Channels
+    for (int ch = 0; ch < 4; ch++) {
+        char key[16];
+        snprintf(key, sizeof(key), "dp1_ch%d", ch + 1);
+        extract_json_value(json_str, key, cfg_hex.dp1_ch[ch], 4);
+
+        snprintf(key, sizeof(key), "dp2_ch%d", ch + 1);
+        extract_json_value(json_str, key, cfg_hex.dp2_ch[ch], 4);
+
+        snprintf(key, sizeof(key), "dp3_ch%d", ch + 1);
+        extract_json_value(json_str, key, cfg_hex.dp3_ch[ch], 4);
+
+        snprintf(key, sizeof(key), "dp4_ch%d", ch + 1);
+        extract_json_value(json_str, key, cfg_hex.dp4_ch[ch], 4);
+    }
+
+    // Convert Control Hex Values to Integers
+    unsigned int test_val = (unsigned int)strtol(cfg_hex.test, NULL, 16) & 0x01;
+    unsigned int freq_val = (unsigned int)strtol(cfg_hex.freq, NULL, 16) & 0xFF;
+    unsigned int ldo_raw  = (unsigned int)strtol(cfg_hex.ldo,  NULL, 16) & 0xFF;
+    unsigned int spst_raw = (unsigned int)strtol(cfg_hex.spst, NULL, 16) & 0x0F;
+
+    // Align bit ordering with UniversalTestBoard_Top:
+    // hw_ldo_en[0]=LDO1 .. [7]=LDO8; hw_spst_sw[0]=SW5 (LDO5 Bias) .. [3]=SW8 (LDO8 Bias)
+    uint8_t hw_ldo_en  = reverse_bits((uint8_t)ldo_raw, 8);
+    uint8_t hw_spst_sw = reverse_bits((uint8_t)spst_raw, 4);
+
+    // 2. Load Task 1 & Task 2 Registers (LDOs & SPST Switches)
+#ifdef LDO_EN_ADDR
+    IOWR(LDO_EN_ADDR, 0, hw_ldo_en);
+#endif
+#ifdef SPST_SW_ADDR
+    IOWR(SPST_SW_ADDR, 0, hw_spst_sw);
+#endif
+#ifdef LED_ADDR
+    IOWR(LED_ADDR, 0, hw_ldo_en);
+#endif
+
+    // 3. Pack and Load Task 3 Registers (AD5263 16 Channels)
+    uint8_t dp_codes[4][4];
+    uint32_t dp1_packed = 0, dp2_packed = 0, dp3_packed = 0, dp4_packed = 0;
+
+    for (int ch = 0; ch < 4; ch++) {
+        dp_codes[0][ch] = (uint8_t)(strtol(cfg_hex.dp1_ch[ch], NULL, 16) & 0xFF);
+        dp_codes[1][ch] = (uint8_t)(strtol(cfg_hex.dp2_ch[ch], NULL, 16) & 0xFF);
+        dp_codes[2][ch] = (uint8_t)(strtol(cfg_hex.dp3_ch[ch], NULL, 16) & 0xFF);
+        dp_codes[3][ch] = (uint8_t)(strtol(cfg_hex.dp4_ch[ch], NULL, 16) & 0xFF);
+
+        dp1_packed |= ((uint32_t)dp_codes[0][ch]) << (ch * 8);
+        dp2_packed |= ((uint32_t)dp_codes[1][ch]) << (ch * 8);
+        dp3_packed |= ((uint32_t)dp_codes[2][ch]) << (ch * 8);
+        dp4_packed |= ((uint32_t)dp_codes[3][ch]) << (ch * 8);
+    }
+
+#ifdef DP1_CH_ADDR
+    IOWR(DP1_CH_ADDR, 0, dp1_packed);
+    IOWR(DP2_CH_ADDR, 0, dp2_packed);
+    IOWR(DP3_CH_ADDR, 0, dp3_packed);
+    IOWR(DP4_CH_ADDR, 0, dp4_packed);
+#endif
+
+    // Trigger AD5263 SPI Master (2 writes per channel + SDO capture) and wait until done
+#ifdef DP_START_ADDR
+    IOWR(DP_START_ADDR, 0, 1);
+    IOWR(DP_START_ADDR, 0, 0);
+#endif
+
+#ifdef SYS_STATUS_ADDR
+    for (int t = 0; t < POLL_TIMEOUT; t++) {
+        if ((IORD(SYS_STATUS_ADDR, 0) & 0x01) == 0) {
+            break; // spi_busy (bit 0) cleared
+        }
+        usleep(100);
+    }
+#else
+    usleep(5000);
+#endif
+
+    // Capture 16-channel SDO readbacks from the 2nd SDI write of each channel
+    uint32_t dp1_sdo = 0, dp2_sdo = 0, dp3_sdo = 0, dp4_sdo = 0;
+    uint32_t sdo_match = 0;
+#ifdef DP1_SDO_DATA_ADDR
+    dp1_sdo = IORD(DP1_SDO_DATA_ADDR, 0);
+    dp2_sdo = IORD(DP2_SDO_DATA_ADDR, 0);
+    dp3_sdo = IORD(DP3_SDO_DATA_ADDR, 0);
+    dp4_sdo = IORD(DP4_SDO_DATA_ADDR, 0);
+#endif
+#ifdef SDO_MATCH_ADDR
+    sdo_match = IORD(SDO_MATCH_ADDR, 0) & 0xFFFF;
+#endif
+
+    // 4. Load Task 4 Parameters (Scan Chain) AFTER Supplies & Digipots Are Settled
+    int scan_hex_len       = (int)strlen(cfg_hex.scan);
+    uint16_t max_scan_bits = (uint16_t)(scan_hex_len * 4);
+    uint16_t scan_len_m    = max_scan_bits;
+    if (cfg_hex.scan_len[0] != '\0') {
+        unsigned int parsed_scan_len = (unsigned int)strtoul(cfg_hex.scan_len, NULL, 10);
+        if (parsed_scan_len <= max_scan_bits) {
+            scan_len_m = (uint16_t)parsed_scan_len;
+        }
+    }
+    int word_count = (scan_hex_len + 7) / 8;
+
+#ifdef TEST_MODE_ADDR
+    IOWR(TEST_MODE_ADDR, 0, test_val);
+#endif
+#ifdef FREQ_DIV_ADDR
+    IOWR(FREQ_DIV_ADDR, 0, freq_val);
+#endif
+#ifdef SCAN_LEN_M_ADDR
+    IOWR_32DIRECT(SCAN_LEN_M_ADDR, 0, (uint32_t)scan_len_m);
+#endif
+
+    uint32_t tx_words[MAX_SCAN_HEX / 8];
+    memset(tx_words, 0, sizeof(tx_words));
+
+#ifdef SCAN_RAM_ADDR
+    char hex_chunk[9];
+    hex_chunk[8] = '\0';
+
+    for (int i = 0; i < word_count; i++) {
+        memset(hex_chunk, '0', 8);
+        int src_offset = i * 8;
+        int chars_to_copy = scan_hex_len - src_offset;
+        if (chars_to_copy > 8) chars_to_copy = 8;
+
+        strncpy(hex_chunk, &cfg_hex.scan[src_offset], chars_to_copy);
+        uint32_t word_val = (uint32_t)strtoul(hex_chunk, NULL, 16);
+        tx_words[i] = word_val;
+        IOWR_32DIRECT(SCAN_RAM_ADDR, i * 4, word_val);
+    }
+#endif
+
+    // Trigger Scan Chain Controller (only if scan_len_m > 0) and wait for completion
+    if (scan_len_m > 0) {
+#ifdef SCAN_START_ADDR
+        IOWR(SCAN_START_ADDR, 0, 1);
+        IOWR(SCAN_START_ADDR, 0, 0);
+#endif
+
+#ifdef SYS_STATUS_ADDR
+        for (int t = 0; t < POLL_TIMEOUT; t++) {
+            if ((IORD(SYS_STATUS_ADDR, 0) & 0x02) == 0) {
+                break; // scan_busy (bit 1) cleared (both TX and RX complete)
+            }
+            usleep(100);
+        }
+#else
+        usleep(50000);
+#endif
+    }
+
+    // 5. Transmit Summary & Requested Readbacks to PC Terminal
+    printf("ACK: PARSED_HEX_OK | TEST_READBACK:%u | FREQ_DIV:0x%02X (%u) | LDO:0x%02X | SPST:0x%X | SC_HEX_CHARS:%d (%u BITS)\n",
+           test_val, freq_val, freq_val, hw_ldo_en, hw_spst_sw, scan_hex_len, (unsigned int)scan_len_m);
+
+    // Report A: Active LDOs (1-8) and Voltages
+    printf("LDO_ON:");
+    int any_ldo_on = 0;
+    for (int n = 1; n <= 8; n++) {
+        if (hw_ldo_en & (1U << (n - 1))) {
+            any_ldo_on = 1;
+            if (n <= 4) {
+                uint32_t mv = calc_vps_mv(dp_codes[0][n - 1]);
+                printf(" LDO%d (%lu mV, Supply)", n, (unsigned long)mv);
+            } else {
+                int ch = n - 5; // 0..3 for LDO5..LDO8
+                if (hw_spst_sw & (1U << ch)) {
+                    uint32_t mv = calc_vb_mv(dp_codes[2][3 - ch]);
+                    printf(" LDO%d (%lu mV, Bias)", n, (unsigned long)mv);
+                } else {
+                    uint32_t mv = calc_vps_mv(dp_codes[1][ch]);
+                    printf(" LDO%d (%lu mV, Supply)", n, (unsigned long)mv);
+                }
+            }
+        }
+    }
+    if (!any_ldo_on) {
+        printf(" NONE");
+    }
+    printf("\n");
+
+    // Report B: Digipot SDO Readback from 2nd SDI Write per Channel
+    print_dp_sdo_line(1, dp1_sdo);
+    print_dp_sdo_line(2, dp2_sdo);
+    print_dp_sdo_line(3, dp3_sdo);
+    print_dp_sdo_line(4, dp4_sdo);
+    printf("SDO_VERIFY_MASK: 0x%04X\n", (unsigned int)sdo_match);
+
+    // Report C: Scan Chain Dout Readback (MSB First, exact scan_len_m bits) when test_mode == 1
+    if (test_val == 1) {
+        int readback_match = 1;
+        printf("READBACK_DATA: ");
+        if (scan_len_m > 0) {
+#ifdef SCAN_RAM_ADDR
+            int rx_hex_len  = (scan_len_m + 3) / 4;
+            int full_words  = rx_hex_len / 8;
+            int rem_nibbles = rx_hex_len % 8;
+
+            for (int i = 0; i < full_words; i++) {
+                uint32_t captured_word = IORD_32DIRECT(SCAN_RAM_ADDR, i * 4);
+                printf("%08X", (unsigned int)captured_word);
+            }
+            if (rem_nibbles > 0) {
+                uint32_t last_word   = IORD_32DIRECT(SCAN_RAM_ADDR, full_words * 4);
+                uint32_t top_nibbles = last_word >> ((8 - rem_nibbles) * 4);
+                printf("%0*X", rem_nibbles, (unsigned int)top_nibbles);
+            }
+
+            // Bit-exact comparison over the transmitted scan_len_m MSB-first bits
+            int cmp_full_words = scan_len_m / 32;
+            int cmp_rem_bits   = scan_len_m % 32;
+            for (int i = 0; i < cmp_full_words; i++) {
+                uint32_t rx_w = IORD_32DIRECT(SCAN_RAM_ADDR, i * 4);
+                if (rx_w != tx_words[i]) {
+                    readback_match = 0;
+                }
+            }
+            if (cmp_rem_bits > 0) {
+                uint32_t mask = 0xFFFFFFFFUL << (32 - cmp_rem_bits);
+                uint32_t rx_w = IORD_32DIRECT(SCAN_RAM_ADDR, cmp_full_words * 4);
+                if ((rx_w & mask) != (tx_words[cmp_full_words] & mask)) {
+                    readback_match = 0;
+                }
+            }
+#endif
+        } else {
+            printf("NONE");
+        }
+        printf("\n");
+        printf("READBACK_MATCH: %s\n", readback_match ? "MATCH" : "MISMATCH");
+    }
+
+    printf("END_OF_RESPONSE\n");
+}
+
+int main(void)
+{
+    static char rx_buf[BUF_SIZE];
+    unsigned int count = 0;
+    char ch;
+
+    /* Non-blocking STDIN */
+    fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
+
+#ifdef LED_ADDR
+    /* Initial state: LED 0 ON */
+    IOWR(LED_ADDR, 0, 0x01);
+#endif
+
+    while (1)
+    {
+        if (read(STDIN_FILENO, &ch, 1) > 0)
+        {
+            if (ch == '\n' || ch == '\r')
+            {
+                if (count > 0)
+                {
+                    rx_buf[count] = '\0';
+                    parse_and_execute_hex_json(rx_buf);
+                    count = 0;
+                }
+            }
+            else if (count < (BUF_SIZE - 1))
+            {
+                rx_buf[count++] = ch;
+            }
+            else
+            {
+                /* Overflow safety buffer flush */
+                count = 0;
+            }
+        }
+    }
+
+    return 0;
+}
