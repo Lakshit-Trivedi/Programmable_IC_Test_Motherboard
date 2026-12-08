@@ -1,0 +1,48 @@
+# jtag_comm.tcl
+set payload [lindex $argv 0]
+append payload "\n"
+
+# Locate JTAG UART bytestream path
+set service_paths [get_service_paths bytestream]
+if {[llength $service_paths] == 0} {
+    puts "ERR: No JTAG UART bytestream path found."
+    exit 1
+}
+
+# Open JTAG UART connection
+set claim_path [lindex $service_paths 0]
+set handle [claim_service bytestream $claim_path ""]
+
+# 1. Flush any leftover stale bytes in the RX FIFO before sending
+bytestream_receive $handle 1024
+
+# 2. Format and send the new payload
+set byte_list [list]
+foreach char [split $payload ""] {
+    if {$char ne ""} {
+        lappend byte_list [scan $char %c]
+    }
+}
+bytestream_send $handle $byte_list
+
+# 3. Poll for complete Nios II report (up to 120 attempts / 6000ms max)
+set rx_text ""
+
+for {set i 0} {$i < 120} {incr i} {
+    after 50
+    set rx_bytes [bytestream_receive $handle 1024]
+    foreach byte $rx_bytes {
+        append rx_text [format %c $byte]
+    }
+
+    if {[string match "*END_OF_RESPONSE*" $rx_text] || [string match "*ERR:*" $rx_text]} {
+        break
+    }
+}
+
+puts "N2_RESP_START"
+puts -nonewline $rx_text
+puts "N2_RESP_END"
+
+# Release handle so subsequent calls aren't locked out
+close_service bytestream $handle

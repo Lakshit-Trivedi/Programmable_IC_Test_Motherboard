@@ -1,0 +1,1690 @@
+import sys
+import math
+import os
+import json
+import time
+import subprocess
+from copy import deepcopy
+
+from PySide6.QtCore import Qt, QLocale, QThread, Signal
+from PySide6.QtGui import QDoubleValidator, QIntValidator
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+# ---------------------------------------------------------------------
+# Configuration defaults & JTAG host paths
+# ---------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "ldos": {
+        i: {
+            "enabled": False,
+            "mode": "Supply",
+            "voltage": 1.8,
+        }
+        for i in range(1, 9)
+    },
+    "currents_ua": {i: 100.0 for i in range(1, 5)},
+}
+
+TARGET_DIR = r"D:\test_backend"
+TARGET_FILENAME = "UTPCB config.json"
+FIXED_SCAN_HEX_LEN = 512  # 512 hex digits = 2048 binary bits allocation
+
+SYSTEM_CONSOLE_EXE = r"D:\intelFPGA_lite\18.1\quartus\sopc_builder\bin\system-console.exe"
+if not os.path.exists(SYSTEM_CONSOLE_EXE):
+    SYSTEM_CONSOLE_EXE = r"C:\intelFPGA_lite\18.1\quartus\sopc_builder\bin\system-console.exe"
+
+TCL_SCRIPT = os.path.join(TARGET_DIR, "jtag_comm.tcl")
+CONFIG_JSON_PATH = os.path.join(TARGET_DIR, TARGET_FILENAME)
+
+# VPS / digital-potentiometer model
+VREF_V = 0.8
+RG_OHMS = 12_000.0
+RAB_OHMS = 50_000.0
+RW_OHMS = 60.0  # AD5263 wiper contact resistance
+RDAC_MAX_CODE = 255
+
+# At D=0, the modeled W-to-B resistance is 2*Rw = 120 ohms.
+VPS_MIN_V = VREF_V * (1.0 + (2.0 * RW_OHMS / RG_OHMS))
+VPS_MAX_V = 4.0
+
+
+def vps_voltage_to_resistance(vout_v):
+    """Return the required RF (= RWB) for the target VPS output voltage."""
+    return RG_OHMS * (vout_v / VREF_V - 1.0)
+
+
+def resistance_to_rdac_code(rwb_ohms):
+    """Convert RWB to the nearest valid 8-bit AD5263 RDAC code."""
+    raw_code = (rwb_ohms - 2.0 * RW_OHMS) * 256.0 / RAB_OHMS
+    code = math.floor(raw_code + 0.5)
+    if not 0 <= code <= RDAC_MAX_CODE:
+        raise ValueError(
+            f"Calculated RDAC code {raw_code:.3f} is outside the 0–255 range."
+        )
+    return code, raw_code
+
+
+def rdac_code_to_resistance(code):
+    """Calculate the modeled wiper-to-B resistance for a digital code."""
+    return (code / 256.0) * RAB_OHMS + 2.0 * RW_OHMS
+
+
+def resistance_to_vps_voltage(rwb_ohms):
+    """Back-calculate the output voltage from the modeled RWB resistance."""
+    return VREF_V * (1.0 + rwb_ohms / RG_OHMS)
+
+
+# VB / DP3 model. DP3 is supplied by the corrected minimum VPS output.
+VB_SUPPLY_V = VPS_MIN_V
+VB_MAX_V = 0.8
+
+
+def vb_voltage_to_resistance(vb_v):
+    """Ideal target RWB for a VB target, before RDAC quantization."""
+    return RAB_OHMS * vb_v / VB_SUPPLY_V
+
+
+def resistance_to_vb_rdac_code(target_rwb_ohms):
+    """Convert a VB target RWB to a valid code using the established model."""
+    raw_code = (target_rwb_ohms - 2.0 * RW_OHMS) * 256.0 / RAB_OHMS
+    code = max(0, min(RDAC_MAX_CODE, math.floor(raw_code + 0.5)))
+    return code, raw_code
+
+
+def resistance_to_vb_voltage(rwb_ohms):
+    """Back-calculate VB using the modeled RWB and 50-kOhm pot span."""
+    return VB_SUPPLY_V * rwb_ohms / RAB_OHMS
+
+
+# Current-reference / DP4 model
+CURRENT_REF_VR_V = 0.064
+CURRENT_MIN_UA = 1.0
+CURRENT_MAX_UA = 300.0
+
+
+def current_reference_n(current_ua):
+    """Piecewise-constant approximation of n based on the supplied graph."""
+    if current_ua < 10.0:
+        return 16.0
+    if current_ua <= 50.0:
+        return 17.0
+    return 18.0
+
+
+def current_to_rset_ohms(current_ua, n_value):
+    """Calculate RSET from ISET = (VR/RSET)*(n/(n-1))."""
+    current_a = current_ua * 1e-6
+    return (CURRENT_REF_VR_V / current_a) * (n_value / (n_value - 1.0))
+
+
+def rset_to_dp4_code(rset_ohms):
+    """Convert target RSET to nearest AD5263 code, saturating at 0..255."""
+    raw_code = (rset_ohms - 2.0 * RW_OHMS) * 256.0 / RAB_OHMS
+    rounded_code = math.floor(raw_code + 0.5)
+    code = max(0, min(RDAC_MAX_CODE, rounded_code))
+    return code, raw_code, (rounded_code < 0 or rounded_code > RDAC_MAX_CODE)
+
+
+def resistance_to_current_ua(rset_ohms, n_value):
+    """Back-calculate ISET in microamps from modeled RSET and selected n."""
+    current_a = (CURRENT_REF_VR_V / rset_ohms) * (n_value / (n_value - 1.0))
+    return current_a * 1e6
+
+
+# ---------------------------------------------------------------------
+# Hexadecimal Serialization & JTAG Host Helpers
+# ---------------------------------------------------------------------
+
+def code_to_3hex_digits(channel_idx: int, rdac_code: int) -> str:
+    """Format 2-bit channel address + 8-bit RDAC code into a 3-character Hex string (12 bits)."""
+    val = ((channel_idx & 0x03) << 8) | (rdac_code & 0xFF)
+    return f"{val:03X}"
+
+
+def build_hardware_binary_json(
+    vps_result,
+    scan_chain_hex: str = "",
+    frequency_val: int = 1,
+    test_flag: bool = False,
+    scan_bit_len=None,
+) -> str:
+    """Convert calculated results, scan chain hex, exact binary bit length, clock divider, and test flag into JSON."""
+    scan_chain_hex = (scan_chain_hex or "").upper().replace("0X", "").strip()
+    if len(scan_chain_hex) > FIXED_SCAN_HEX_LEN:
+        scan_chain_hex = scan_chain_hex[:FIXED_SCAN_HEX_LEN]
+
+    max_bits = len(scan_chain_hex) * 4
+    if scan_bit_len is None:
+        effective_bit_len = max_bits
+    else:
+        effective_bit_len = max(0, min(int(scan_bit_len), max_bits))
+
+    # 0. Test Flag -> 1 Hex Digit (1 if readback enabled, 0 otherwise)
+    test_hex = "1" if test_flag else "0"
+
+    # 1. Frequency -> 2 Hex Digits
+    freq_hex = f"{frequency_val & 0xFF:02X}"
+
+    # 2. LDO Enable Bits -> 2 Hex Digits
+    ldo_val = 0
+    for n in range(1, 9):
+        if vps_result["ldo_enable_bits"][n]:
+            ldo_val |= (1 << (8 - n))
+    ldo_hex = f"{ldo_val:02X}"
+
+    # 3. SPST Switches -> 1 Hex Digit
+    sw_bits = [vps_result["switch_bits"][f"SW{i}"] for i in range(1, 5)]
+    spst_val = 0
+    for i, b in enumerate(sw_bits):
+        if b:
+            spst_val |= (1 << (3 - i))
+    spst_hex = f"{spst_val:01X}"
+
+    # 4. AD5263 Channels -> 3 Hex Digits each (Flattened Keys)
+    dp_codes = {1: [0] * 4, 2: [0] * 4, 3: [0] * 4, 4: [0] * 4}
+    for (dp_num, ch_num), code_val in vps_result["dp_channels"].items():
+        dp_codes[dp_num][ch_num - 1] = code_val
+
+    payload = {
+        "test": test_hex,
+        "freq": freq_hex,
+        "ldo": ldo_hex,
+        "spst": spst_hex,
+        "scan_len": str(effective_bit_len),
+    }
+
+    for dp in range(1, 5):
+        for ch in range(4):
+            payload[f"dp{dp}_ch{ch+1}"] = code_to_3hex_digits(ch, dp_codes[dp][ch])
+
+    payload["scan"] = scan_chain_hex
+
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def hex_to_msb_bits(hex_str: str, bit_len: int) -> str:
+    """Convert MSB-first hex string into an exact `bit_len`-character binary string."""
+    cleaned = (hex_str or "").strip().replace("0x", "").replace("0X", "")
+    if not cleaned or bit_len <= 0:
+        return ""
+    full_bits = bin(int(cleaned, 16))[2:].zfill(len(cleaned) * 4)
+    return full_bits[:bit_len]
+
+
+def send_file_config():
+    """Read UTPCB config.json, transmit via JTAG system-console, and verify Dout readback if enabled."""
+    if not os.path.exists(CONFIG_JSON_PATH):
+        msg = f"[Python Host] Error: Configuration file not found at {CONFIG_JSON_PATH}"
+        print(msg, flush=True)
+        return False, msg
+
+    with open(CONFIG_JSON_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    test_mode = str(data.get("test", "0"))
+    scan_hex = str(data.get("scan", "")).strip()
+    default_bits = len(scan_hex) * 4
+    try:
+        scan_len = int(data.get("scan_len", default_bits))
+    except (TypeError, ValueError):
+        scan_len = default_bits
+
+    json_payload = json.dumps(data, separators=(",", ":"))
+
+    print(f"\n[Python Host] Loaded Hex Payload ({len(json_payload)} bytes)", flush=True)
+    print(f"[Python Host] Operating Mode: {'TEST (Readback Enabled)' if test_mode == '1' else 'WRITE ONLY'}", flush=True)
+    if scan_len > 0:
+        print(f"[Python Host] Scan Chain Transmitted Bit Length: {scan_len} bits", flush=True)
+
+    cmd = [
+        SYSTEM_CONSOLE_EXE,
+        "--cli",
+        f"--script={TCL_SCRIPT}",
+        json_payload,
+    ]
+
+    try:
+        print("[Python Host] Executing JTAG transmission via system-console...", flush=True)
+        start = time.time()
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        elapsed = time.time() - start
+        stdout = result.stdout
+
+        if "N2_RESP_START" in stdout and "N2_RESP_END" in stdout:
+            response = stdout.split("N2_RESP_START")[1].split("N2_RESP_END")[0].strip()
+            readback_hex = None
+            nios_match_flag = None
+
+            print(f"\n==================== Nios II Response ({elapsed:.2f}s) ====================", flush=True)
+            for line in response.splitlines():
+                if line == "END_OF_RESPONSE":
+                    continue
+                elif line.startswith("ACK:"):
+                    print(f"[FPGA ACK]       : {line}", flush=True)
+                elif line.startswith("LDO_ON:"):
+                    print(f"[Active LDOs]    : {line.replace('LDO_ON:', '').strip()}", flush=True)
+                elif line.startswith(("DP1:", "DP2:", "DP3:", "DP4:")):
+                    print(f"[Digipot SDO]    : {line}", flush=True)
+                elif line.startswith("SDO_VERIFY_MASK:"):
+                    print(f"[Digipot Verify] : {line}", flush=True)
+                elif line.startswith("READBACK_DATA:"):
+                    readback_hex = line.replace("READBACK_DATA:", "").strip()
+                    print(f"[DUT Readback]   : {readback_hex}", flush=True)
+                elif line.startswith("READBACK_MATCH:"):
+                    nios_match_flag = line.replace("READBACK_MATCH:", "").strip()
+                else:
+                    print(f"[Nios II Console]: {line}", flush=True)
+
+            summary_note = f"Board configured successfully ({elapsed:.2f}s)."
+
+            if test_mode == "1":
+                tx_bits = hex_to_msb_bits(scan_hex, scan_len)
+                if readback_hex is None or readback_hex == "NONE":
+                    rx_bits = ""
+                else:
+                    rx_bits = hex_to_msb_bits(readback_hex, scan_len)
+
+                bits_equal = (len(rx_bits) == scan_len) and (tx_bits == rx_bits)
+                if nios_match_flag is not None:
+                    bits_equal = bits_equal and (nios_match_flag == "MATCH")
+
+                if bits_equal:
+                    check_msg = f"MATCH - Readback Dout matches the transmitted scan chain data ({scan_len} bits)."
+                    print(f"[Readback Check] : {check_msg}", flush=True)
+                    summary_note += f" Readback: MATCH ({scan_len} bits)."
+                else:
+                    check_msg = (
+                        f"MISMATCH - Readback Dout does NOT match the transmitted scan chain data ({scan_len} bits)! "
+                        f"[TX: {tx_bits or 'NONE'} | RX: {rx_bits or 'NONE'}]"
+                    )
+                    print(f"[Readback Check] : {check_msg}", flush=True)
+                    summary_note += f" Readback: MISMATCH ({scan_len} bits)."
+
+            print("====================================================================\n", flush=True)
+            return True, summary_note
+        else:
+            print("[Python Host] RAW STDOUT:", flush=True)
+            print(stdout, flush=True)
+            if result.stderr:
+                print("[Python Host] RAW STDERR:", flush=True)
+                print(result.stderr, flush=True)
+            return False, "JTAG transmission finished without valid Nios II response."
+
+    except subprocess.TimeoutExpired:
+        msg = "[Python Host] Timed out waiting for hardware response."
+        print(msg, flush=True)
+        return False, msg
+    except Exception as e:
+        msg = f"[Python Host] Error: {e}"
+        print(msg, flush=True)
+        return False, msg
+
+
+class ConfigSenderWorker(QThread):
+    """Runs JTAG configuration in the background so the GUI never freezes or closes."""
+    finished_signal = Signal(bool, str)
+
+    def run(self):
+        success, status_msg = send_file_config()
+        self.finished_signal.emit(success, status_msg)
+
+
+# ---------------------------------------------------------------------
+# Reusable UI helpers
+# ---------------------------------------------------------------------
+
+def make_section_title(text):
+    label = QLabel(text)
+    label.setObjectName("sectionTitle")
+    return label
+
+
+def make_card():
+    card = QFrame()
+    card.setObjectName("card")
+    card.setFrameShape(QFrame.Shape.StyledPanel)
+    return card
+
+
+class NumericLineEdit(QLineEdit):
+    """Plain-text numeric input. Avoids QDoubleSpinBox editor/focus issues."""
+    valueChanged = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._minimum = 0.0
+        self._maximum = 1e9
+        self._decimals = 3
+        self._last_valid_value = 0.0
+        self.setReadOnly(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.setClearButtonEnabled(False)
+        self.setValidator(QDoubleValidator(self._minimum, self._maximum, self._decimals, self))
+        self.textEdited.connect(self._on_text_edited)
+
+    def _on_text_edited(self, text):
+        try:
+            value = float(text.strip())
+        except (TypeError, ValueError):
+            return
+        if math.isfinite(value):
+            self._last_valid_value = value
+            self.valueChanged.emit(value)
+
+    def value(self):
+        try:
+            value = float(self.text().strip())
+            return value if math.isfinite(value) else self._last_valid_value
+        except (TypeError, ValueError):
+            return self._last_valid_value
+
+    def setValue(self, value):
+        value = float(value)
+        self._last_valid_value = value
+        self.setText(f"{value:.{self._decimals}f}".rstrip("0").rstrip("."))
+        self.valueChanged.emit(value)
+
+    def setRange(self, minimum, maximum):
+        self._minimum, self._maximum = float(minimum), float(maximum)
+        self.setValidator(QDoubleValidator(self._minimum, self._maximum, self._decimals, self))
+        self._update_validator_locale()
+
+    def setDecimals(self, decimals):
+        self._decimals = int(decimals)
+        self.setValidator(QDoubleValidator(self._minimum, self._maximum, self._decimals, self))
+        self._update_validator_locale()
+
+    def _update_validator_locale(self):
+        self.validator().setLocale(QLocale.c())
+        self.validator().setNotation(QDoubleValidator.Notation.StandardNotation)
+
+    def setSingleStep(self, *_): pass
+    def setSuffix(self, *_): pass
+    def setKeyboardTracking(self, *_): pass
+    def setAccelerated(self, *_): pass
+    def setButtonSymbols(self, *_): pass
+    def setLocale(self, *_): self._update_validator_locale()
+
+
+class LdoRow(QWidget):
+    """One LDO row, including enable, optional mode, and voltage input."""
+
+    def __init__(self, ldo_number, on_change, parent=None):
+        super().__init__(parent)
+        self.ldo_number = ldo_number
+        self.on_change = on_change
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(10)
+
+        self.name_label = QLabel(f"LDO {ldo_number}")
+        self.name_label.setMinimumWidth(68)
+        self.name_label.setStyleSheet("font-weight: 600; padding-left: 3px;")
+        layout.addWidget(self.name_label)
+
+        self.enabled_box = QCheckBox("Off")
+        self.enabled_box.setMinimumWidth(76)
+        self.enabled_box.setStyleSheet("QCheckBox { spacing: 9px; padding: 4px 3px; }")
+        self.enabled_box.setChecked(False)
+        self.enabled_box.stateChanged.connect(self._enabled_changed)
+        layout.addWidget(self.enabled_box)
+
+        self.mode_combo = None
+        if ldo_number >= 5:
+            self.mode_combo = QComboBox()
+            self.mode_combo.addItems(["Supply Voltage", "Bias Voltage"])
+            self.mode_combo.setMinimumWidth(155)
+            self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+            layout.addWidget(self.mode_combo)
+        else:
+            spacer = QLabel("Supply Voltage")
+            spacer.setMinimumWidth(155)
+            spacer.setStyleSheet("font-weight: 600; padding-left: 3px;")
+            layout.addWidget(spacer)
+
+        self.voltage_spin = NumericLineEdit()
+        self.voltage_spin.setStyleSheet(
+            "QLineEdit { background: #ffffff; color: #202938; border: 1px solid #cbd5e1; "
+            "border-radius: 7px; padding: 5px 8px; min-height: 25px; "
+            "selection-background-color: #3974c6; selection-color: #ffffff; }"
+        )
+        self.voltage_spin.setReadOnly(False)
+        self.voltage_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.voltage_spin.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.voltage_spin.setKeyboardTracking(False)
+        self.voltage_spin.setAccelerated(False)
+        self.voltage_spin.setLocale(QLocale.c())
+        self.voltage_spin.setDecimals(3)
+        self.voltage_spin.setSingleStep(0.1)
+        self.voltage_spin.setSuffix(" V")
+        self.voltage_spin.setMinimumWidth(145)
+        self.voltage_spin.setRange(0.8, 4.0)
+        self.voltage_spin.setValue(1.8)
+        self.voltage_spin.valueChanged.connect(self._changed)
+        layout.addWidget(self.voltage_spin)
+
+        self.rounded_value = QLineEdit()
+        self.rounded_value.setReadOnly(True)
+        self.rounded_value.setPlaceholderText("Configure first")
+        self.rounded_value.setFixedWidth(112)
+        self.rounded_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rounded_value.setStyleSheet(
+            "QLineEdit { background: #f3f6fa; color: #202938; border: 1px solid #e1e7ef; border-radius: 5px; padding: 4px; }"
+        )
+        self.rounded_value.setToolTip("Back-calculated voltage after digital-potentiometer quantization")
+        layout.addWidget(self.rounded_value)
+        self.rounded_value.setText("—")
+
+        layout.addStretch(1)
+        self._update_voltage_range()
+
+    def _enabled_changed(self, state):
+        self.enabled_box.setText("On" if self.enabled_box.isChecked() else "Off")
+        self.on_change()
+
+    def _mode_changed(self):
+        self._update_voltage_range()
+        self.on_change()
+
+    def _update_voltage_range(self):
+        if self.ldo_number >= 5 and self.mode_combo.currentIndex() == 1:
+            self.voltage_spin.setRange(0.0, 0.8)
+            self.voltage_spin.setSingleStep(0.05)
+            if self.voltage_spin.value() > 0.8:
+                self.voltage_spin.setValue(0.8)
+        else:
+            self.voltage_spin.setRange(0.0, 10.0)
+            self.voltage_spin.setSingleStep(0.1)
+
+    def set_voltage_error(self, message=""):
+        if message:
+            self.voltage_spin.setStyleSheet(
+                "QLineEdit { border: 2px solid #c62828; background-color: #fff1f1; }"
+            )
+            self.voltage_spin.setToolTip(message)
+        else:
+            self.voltage_spin.setStyleSheet("")
+            self.voltage_spin.setToolTip("")
+
+    def set_actual_value(self, value):
+        self.rounded_value.setText("—" if value is None else f"{value:.2f} V")
+
+    def _changed(self, value):
+        self.set_voltage_error()
+        self.set_actual_value(None)
+        self.on_change()
+
+    def get_config(self):
+        mode = "Supply" if self.mode_combo is None or self.mode_combo.currentIndex() == 0 else "Bias"
+        return {
+            "enabled": self.enabled_box.isChecked(),
+            "mode": mode,
+            "voltage": self.voltage_spin.value(),
+        }
+
+    def set_config(self, config):
+        self.enabled_box.blockSignals(True)
+        self.voltage_spin.blockSignals(True)
+        if self.mode_combo is not None:
+            self.mode_combo.blockSignals(True)
+
+        self.enabled_box.setChecked(config["enabled"])
+        if self.mode_combo is not None:
+            self.mode_combo.setCurrentIndex(0 if config["mode"] == "Supply" else 1)
+
+        self._update_voltage_range()
+        self.voltage_spin.setValue(config["voltage"])
+        self.set_actual_value(None)
+
+        self.enabled_box.blockSignals(False)
+        self.voltage_spin.blockSignals(False)
+        if self.mode_combo is not None:
+            self.mode_combo.blockSignals(False)
+
+
+class CurrentReferenceRow(QWidget):
+    def __init__(self, ref_number, on_change, parent=None):
+        super().__init__(parent)
+        self.on_change = on_change
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(12)
+
+        label = QLabel(f"I{ref_number}")
+        label.setMinimumWidth(52)
+        label.setStyleSheet("font-weight: 600; padding-left: 3px;")
+        layout.addWidget(label)
+
+        self.current_spin = NumericLineEdit()
+        self.current_spin.setStyleSheet(
+            "QLineEdit { background: #ffffff; color: #202938; border: 1px solid #cbd5e1; "
+            "border-radius: 7px; padding: 5px 8px; min-height: 25px; "
+            "selection-background-color: #3974c6; selection-color: #ffffff; }"
+        )
+        self.current_spin.setReadOnly(False)
+        self.current_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.current_spin.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.current_spin.setKeyboardTracking(False)
+        self.current_spin.setLocale(QLocale.c())
+        self.current_spin.setRange(CURRENT_MIN_UA, CURRENT_MAX_UA)
+        self.current_spin.setDecimals(1)
+        self.current_spin.setSingleStep(10.0)
+        self.current_spin.setSuffix(" µA")
+        self.current_spin.setValue(100.0)
+        self.current_spin.setMinimumWidth(175)
+        self.current_spin.valueChanged.connect(self._current_changed)
+        layout.addWidget(self.current_spin)
+
+        self.rounded_value = QLineEdit()
+        self.rounded_value.setReadOnly(True)
+        self.rounded_value.setPlaceholderText("Configure first")
+        self.rounded_value.setFixedWidth(112)
+        self.rounded_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rounded_value.setStyleSheet(
+            "QLineEdit { background: #f3f6fa; color: #202938; border: 1px solid #e1e7ef; border-radius: 5px; padding: 4px; }"
+        )
+        self.rounded_value.setToolTip("Back-calculated current after digital-potentiometer quantization")
+        layout.addWidget(self.rounded_value)
+        self.rounded_value.setText("—")
+
+        layout.addStretch(1)
+
+    def set_actual_value(self, value):
+        self.rounded_value.setText("—" if value is None else f"{value:.0f} µA")
+
+    def _current_changed(self, value):
+        self.set_actual_value(None)
+        self.on_change()
+
+    def get_value(self):
+        return self.current_spin.value()
+
+    def set_value(self, value):
+        self.current_spin.blockSignals(True)
+        self.current_spin.setValue(value)
+        self.current_spin.blockSignals(False)
+        self.set_actual_value(None)
+
+
+# ---------------------------------------------------------------------
+# Home screen
+# ---------------------------------------------------------------------
+
+class HomeScreen(QWidget):
+    def __init__(self, open_board_control, open_scan_chain, parent=None):
+        super().__init__(parent)
+        self.open_board_control = open_board_control
+        self.open_scan_chain = open_scan_chain
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(48, 40, 48, 40)
+        outer.setSpacing(20)
+
+        title = QLabel("Universal Test Board")
+        title.setObjectName("mainTitle")
+        subtitle = QLabel("Select an operation to continue.")
+        subtitle.setObjectName("subtitle")
+
+        outer.addWidget(title)
+        outer.addWidget(subtitle)
+        outer.addSpacing(18)
+
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setSpacing(20)
+
+        board_button = QPushButton("Board Control")
+        board_button.setObjectName("largeButton")
+        board_button.setMinimumHeight(150)
+        board_button.clicked.connect(self.open_board_control)
+
+        scan_button = QPushButton("Scan Chain\nSignal Generation")
+        scan_button.setObjectName("largeButton")
+        scan_button.setMinimumHeight(150)
+        scan_button.clicked.connect(self.open_scan_chain)
+
+        buttons_layout.addWidget(board_button)
+        buttons_layout.addWidget(scan_button)
+        outer.addLayout(buttons_layout)
+        outer.addStretch(1)
+
+
+# ---------------------------------------------------------------------
+# Scan chain screen
+# ---------------------------------------------------------------------
+
+class ScanChainScreen(QWidget):
+    """Accept and retain hexadecimal scan-chain payload, binary bit length, clock division integer n, and test readback flag."""
+
+    def __init__(
+        self,
+        get_saved_data,
+        get_saved_bit_len,
+        get_saved_n,
+        get_saved_test,
+        save_data,
+        go_home,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.get_saved_data = get_saved_data
+        self.get_saved_bit_len = get_saved_bit_len
+        self.get_saved_n = get_saved_n
+        self.get_saved_test = get_saved_test
+        self.save_data = save_data
+        self.go_home = go_home
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 12, 18, 12)
+        root.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        home_button = QPushButton("← Home")
+        home_button.clicked.connect(self.go_home)
+        top_row.addWidget(home_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        title = QLabel("SCAN CHAIN CODE")
+        title.setObjectName("pageTitle")
+        top_row.addWidget(title)
+        top_row.addStretch(1)
+        root.addLayout(top_row)
+
+        editor_card = make_card()
+        editor_layout = QVBoxLayout(editor_card)
+        editor_layout.setContentsMargins(12, 12, 12, 12)
+        editor_layout.setSpacing(8)
+
+        editor_label = QLabel("Hexadecimal scan chain data")
+        editor_layout.addWidget(editor_label)
+
+        self.code_editor = QTextEdit()
+        self.code_editor.setObjectName("scanChainEditor")
+        self.code_editor.setPlaceholderText(
+            "Paste the scan chain code here in hexadecimal format (e.g., 1F3A, 0xA5)..."
+        )
+        self.code_editor.setMinimumHeight(120)
+        self.code_editor.setAcceptRichText(False)
+        editor_layout.addWidget(self.code_editor)
+
+        # Total scan chain bit length (binary) input row
+        bit_len_row = QHBoxLayout()
+        bit_len_row.setContentsMargins(0, 4, 0, 0)
+        bit_len_row.setSpacing(12)
+
+        bit_len_label = QLabel("Total scan chain bit length (binary):")
+        bit_len_label.setStyleSheet("font-weight: 600;")
+        bit_len_row.addWidget(bit_len_label)
+
+        self.bit_len_input = QLineEdit()
+        self.bit_len_input.setFixedWidth(160)
+        self.bit_len_input.setValidator(QIntValidator(1, FIXED_SCAN_HEX_LEN * 4, self))
+        self.bit_len_input.setPlaceholderText("Decimal bit length")
+        saved_bit_len = self.get_saved_bit_len()
+        if saved_bit_len > 0:
+            self.bit_len_input.setText(str(saved_bit_len))
+        bit_len_row.addWidget(self.bit_len_input)
+
+        bit_len_hint = QLabel(
+            "Decimal bit count to transmit (must not exceed 4 × hex digits; trailing unused LSBs are omitted)"
+        )
+        bit_len_hint.setObjectName("muted")
+        bit_len_row.addWidget(bit_len_hint)
+        bit_len_row.addStretch(1)
+
+        editor_layout.addLayout(bit_len_row)
+
+        # Inline readback enable control matching Board Control style (Yes/No toggle)
+        readback_row = QHBoxLayout()
+        readback_row.setContentsMargins(0, 4, 0, 0)
+        readback_row.setSpacing(10)
+
+        readback_label = QLabel("Test Code (Enable Readback)")
+        readback_label.setStyleSheet("font-weight: 600;")
+        readback_row.addWidget(readback_label)
+
+        self.readback_box = QCheckBox("No")
+        self.readback_box.setMinimumWidth(76)
+        self.readback_box.setStyleSheet("QCheckBox { spacing: 9px; padding: 4px 3px; }")
+        self.readback_box.setChecked(self.get_saved_test())
+        self.readback_box.setText("Yes" if self.get_saved_test() else "No")
+        self.readback_box.stateChanged.connect(self._readback_changed)
+        readback_row.addWidget(self.readback_box)
+        readback_row.addStretch(1)
+
+        editor_layout.addLayout(readback_row)
+        root.addWidget(editor_card)
+
+        # Clock Frequency section
+        freq_card = make_card()
+        freq_layout = QVBoxLayout(freq_card)
+        freq_layout.setContentsMargins(12, 12, 12, 12)
+        freq_layout.setSpacing(8)
+
+        freq_title = QLabel("Clock Frequency")
+        freq_title.setStyleSheet("font-weight: bold; font-size: 16px;")
+        freq_layout.addWidget(freq_title)
+
+        freq_input_row = QHBoxLayout()
+        freq_input_row.setSpacing(12)
+
+        n_label = QLabel("Enter value of n:")
+        freq_input_row.addWidget(n_label)
+
+        self.n_input = QLineEdit()
+        self.n_input.setFixedWidth(120)
+        self.n_input.setValidator(QIntValidator(1, 255, self))
+        self.n_input.setPlaceholderText("Integer n")
+        self.n_input.setText(str(self.get_saved_n()))
+        freq_input_row.addWidget(self.n_input)
+
+        freq_info_label = QLabel(
+            "Frequency (F) is 50MHz (standard clock frequency of the FPGA).   |   Clock Frequency (CF) = F/n"
+        )
+        freq_info_label.setObjectName("muted")
+        freq_input_row.addWidget(freq_info_label)
+        freq_input_row.addStretch(1)
+
+        freq_layout.addLayout(freq_input_row)
+        root.addWidget(freq_card)
+
+        instructions = QLabel(
+            "Instructions\n"
+            "1. Paste the scan chain code data using hexadecimal digits (0-9, A-F).\n"
+            "2. Enter the decimal value for Total scan chain bit length (binary), equal to or less than 4 × hex digits.\n"
+            "3. Enter an integer value for clock divider n.\n"
+            "4. Click Save Changes. The data will be saved in hexadecimal format along with the exact binary bit length.\n"
+            "5. Open Board Control, select the required voltage and current values, then press Configure Board.\n"
+            "6. Test Code Readback: When the readback toggle is set to Yes, the entered scan chain code will be written and then read back by the FPGA through the DUT. If set to No, the code will only be written."
+        )
+        instructions.setWordWrap(True)
+        instructions.setObjectName("muted")
+        root.addWidget(instructions)
+
+        bottom_row = QHBoxLayout()
+        self.bit_count_label = QLabel("Hex Digits: 0 -> Max Binary Bits: 0")
+        self.bit_count_label.setObjectName("muted")
+        self.code_editor.textChanged.connect(self._update_bit_count)
+        bottom_row.addWidget(self.bit_count_label)
+        bottom_row.addStretch(1)
+
+        save_button = QPushButton("Save Changes")
+        save_button.setObjectName("primaryButton")
+        save_button.setMinimumWidth(150)
+        save_button.clicked.connect(self.save_changes)
+        bottom_row.addWidget(save_button)
+        root.addLayout(bottom_row)
+
+        saved_data = self.get_saved_data()
+        if saved_data:
+            self.code_editor.setPlainText(saved_data)
+        self._update_bit_count()
+
+    def _readback_changed(self, state):
+        self.readback_box.setText("Yes" if self.readback_box.isChecked() else "No")
+
+    def _normalized_hex(self):
+        text = self.code_editor.toPlainText().strip()
+        cleaned = text.replace("0x", "").replace("0X", "")
+        return "".join(cleaned.split()).upper()
+
+    def _update_bit_count(self):
+        hex_str = self._normalized_hex()
+        binary_bits = len(hex_str) * 4
+        self.bit_count_label.setText(f"Hex Digits: {len(hex_str)} -> Max Binary Bits: {binary_bits}")
+
+    def save_changes(self):
+        hex_str = self._normalized_hex()
+        if not hex_str:
+            QMessageBox.warning(self, "Missing scan chain data", "Paste the scan chain code in hexadecimal format first.")
+            return
+
+        if any(c not in "0123456789ABCDEF" for c in hex_str):
+            QMessageBox.warning(self, "Invalid Hex Data", "Scan chain data must contain only hexadecimal digits (0-9, A-F).")
+            return
+
+        if len(hex_str) > FIXED_SCAN_HEX_LEN:
+            QMessageBox.warning(
+                self,
+                "Scan Chain Too Long",
+                f"Maximum scan chain length is {FIXED_SCAN_HEX_LEN} hex digits ({FIXED_SCAN_HEX_LEN * 4} bits).",
+            )
+            return
+
+        max_hex_bits = len(hex_str) * 4
+        bit_len_text = self.bit_len_input.text().strip()
+        if not bit_len_text or not bit_len_text.isdigit() or int(bit_len_text) < 1:
+            QMessageBox.warning(
+                self,
+                "Invalid Scan Chain Bit Length",
+                "Please enter a valid positive decimal integer for Total scan chain bit length (binary).",
+            )
+            return
+
+        bit_len_val = int(bit_len_text)
+        if bit_len_val > max_hex_bits:
+            QMessageBox.warning(
+                self,
+                "Bit Length Exceeds Hex Data",
+                f"Total scan chain bit length ({bit_len_val} bits) cannot be greater than "
+                f"the bit length of the entered hexadecimal code ({max_hex_bits} bits for {len(hex_str)} hex digits).",
+            )
+            return
+
+        n_text = self.n_input.text().strip()
+        if not n_text or not n_text.isdigit() or int(n_text) < 1:
+            QMessageBox.warning(
+                self,
+                "Invalid Clock Divider",
+                "Please enter a valid positive integer value for n (n >= 1).",
+            )
+            return
+
+        n_val = int(n_text)
+        test_val = self.readback_box.isChecked()
+        self.save_data(hex_str, bit_len_val, n_val, test_val)
+        QMessageBox.information(
+            self,
+            "Scan chain saved",
+            f"The scan chain data ({len(hex_str)} hex chars / {max_hex_bits} max bits), "
+            f"actual transmitted bit length ({bit_len_val} binary bits), "
+            f"frequency divider (n={n_val}), and test option (readback={test_val}) have been saved.",
+        )
+        self.go_home()
+
+
+# ---------------------------------------------------------------------
+# Board control screen
+# ---------------------------------------------------------------------
+
+class BoardControlScreen(QWidget):
+    def __init__(
+        self,
+        go_home,
+        get_scan_chain_hex,
+        get_scan_bit_len,
+        get_frequency_n,
+        get_test_flag,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.go_home = go_home
+        self.get_scan_chain_hex = get_scan_chain_hex
+        self.get_scan_bit_len = get_scan_bit_len
+        self.get_frequency_n = get_frequency_n
+        self.get_test_flag = get_test_flag
+        self.last_configured_scan_chain_data = None
+        self.applied_config = None
+        self.last_vps_configuration = None
+        self.baseline_config = deepcopy(DEFAULT_CONFIG)
+        self.ldo_rows = {}
+        self.current_rows = {}
+        self._sender_worker = None
+        self._pending_hex_json = ""
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 12, 18, 12)
+        root.setSpacing(8)
+
+        # Header / navigation
+        header = QHBoxLayout()
+        back_button = QPushButton("← Home")
+        back_button.setObjectName("secondaryButton")
+        back_button.clicked.connect(self.go_home)
+
+        title = QLabel("Board Control")
+        title.setObjectName("pageTitle")
+
+        header.addWidget(back_button)
+        header.addSpacing(12)
+        header.addWidget(title)
+        header.addStretch(1)
+        root.addLayout(header)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(7)
+
+        content_layout.addWidget(make_section_title("LDO Configuration"))
+
+        ldo_grid = QGridLayout()
+        ldo_grid.setHorizontalSpacing(16)
+        ldo_grid.setVerticalSpacing(10)
+
+        left_card = make_card()
+        left_layout = QVBoxLayout(left_card)
+        left_layout.setContentsMargins(12, 8, 12, 8)
+        left_layout.setSpacing(4)
+        left_title = QLabel("LDO 1–4")
+        left_title.setStyleSheet("padding-left: 3px;")
+        left_layout.addWidget(left_title)
+        left_header = QHBoxLayout()
+        left_header.setContentsMargins(4, 0, 4, 0)
+        left_header.setSpacing(330)
+
+        voltage_heading = QLabel("Voltage input")
+        voltage_heading.setFixedWidth(120)
+        voltage_heading.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        left_header.addWidget(voltage_heading)
+
+        rounded_heading = QLabel("Voltage value (rounded off)")
+        rounded_heading.setFixedWidth(210)
+        rounded_heading.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        left_header.addWidget(rounded_heading)
+
+        left_header.addStretch(1)
+        left_layout.addLayout(left_header)
+        for number in range(1, 5):
+            row = LdoRow(number, self._mark_pending)
+            self.ldo_rows[number] = row
+            left_layout.addWidget(row)
+        left_layout.addStretch(1)
+
+        right_card = make_card()
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(12, 8, 12, 8)
+        right_layout.setSpacing(4)
+        right_title = QLabel("LDO 5–8")
+        right_title.setStyleSheet("padding-left: 3px;")
+        right_layout.addWidget(right_title)
+        right_header = QHBoxLayout()
+        right_header.setContentsMargins(4, 0, 4, 0)
+        right_header.setSpacing(330)
+
+        mode_heading = QLabel("Voltage input")
+        mode_heading.setFixedWidth(120)
+        mode_heading.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        right_header.addWidget(mode_heading)
+
+        rounded_heading = QLabel("Voltage value (rounded off)")
+        rounded_heading.setFixedWidth(210)
+        rounded_heading.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        right_header.addWidget(rounded_heading)
+
+        right_header.addStretch(1)
+        right_layout.addLayout(right_header)
+
+        for number in range(5, 9):
+            row = LdoRow(number, self._mark_pending)
+            self.ldo_rows[number] = row
+            right_layout.addWidget(row)
+        right_layout.addStretch(1)
+
+        ldo_grid.addWidget(left_card, 0, 0)
+        ldo_grid.addWidget(right_card, 0, 1)
+        ldo_grid.setColumnStretch(0, 1)
+        ldo_grid.setColumnStretch(1, 1)
+        content_layout.addLayout(ldo_grid)
+
+        ldo_ranges = QLabel(
+            "Supply voltage (VPS): 0.808–4.0 V     |     Bias voltage (VB): 0–0.8 V"
+        )
+        ldo_ranges.setObjectName("rangeLabel")
+        content_layout.addWidget(ldo_ranges)
+
+        content_layout.addWidget(make_section_title("Current Reference Configuration"))
+
+        current_grid = QGridLayout()
+        current_grid.setHorizontalSpacing(16)
+        current_grid.setVerticalSpacing(10)
+
+        current_left = make_card()
+        current_left_layout = QVBoxLayout(current_left)
+        current_left_layout.setContentsMargins(12, 8, 12, 8)
+        current_left_layout.setSpacing(4)
+
+        current_left_title = QLabel("Current References 1–2")
+        current_left_title.setStyleSheet("padding-left: 3px; font-weight: bold;")
+        current_left_layout.addWidget(current_left_title)
+
+        current_left_header = QHBoxLayout()
+        current_left_header.setContentsMargins(4, 0, 4, 0)
+        current_left_header.setSpacing(120)
+
+        current_input_heading_left = QLabel("Current input")
+        current_input_heading_left.setFixedWidth(120)
+        current_input_heading_left.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        current_left_header.addWidget(current_input_heading_left)
+
+        current_rounded_heading_left = QLabel("Current value (rounded off)")
+        current_rounded_heading_left.setFixedWidth(220)
+        current_rounded_heading_left.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        current_left_header.addWidget(current_rounded_heading_left)
+
+        current_left_header.addStretch(1)
+        current_left_layout.addLayout(current_left_header)
+
+        for number in (1, 2):
+            row = CurrentReferenceRow(number, self._mark_pending)
+            self.current_rows[number] = row
+            current_left_layout.addWidget(row)
+        current_left_layout.addStretch(1)
+
+        current_right = make_card()
+        current_right_layout = QVBoxLayout(current_right)
+        current_right_layout.setContentsMargins(12, 8, 12, 8)
+        current_right_layout.setSpacing(4)
+
+        current_right_title = QLabel("Current References 3–4")
+        current_right_title.setStyleSheet("padding-left: 3px; font-weight: bold;")
+        current_right_layout.addWidget(current_right_title)
+
+        current_right_header = QHBoxLayout()
+        current_right_header.setContentsMargins(4, 0, 4, 0)
+        current_right_header.setSpacing(120)
+
+        current_input_heading_right = QLabel("Current input")
+        current_input_heading_right.setFixedWidth(120)
+        current_input_heading_right.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        current_right_header.addWidget(current_input_heading_right)
+
+        current_rounded_heading_right = QLabel("Current value (rounded off)")
+        current_rounded_heading_right.setFixedWidth(220)
+        current_rounded_heading_right.setStyleSheet("font-weight: bold; padding-left: 3px;")
+        current_right_header.addWidget(current_rounded_heading_right)
+
+        current_right_header.addStretch(1)
+        current_right_layout.addLayout(current_right_header)
+
+        for number in (3, 4):
+            row = CurrentReferenceRow(number, self._mark_pending)
+            self.current_rows[number] = row
+            current_right_layout.addWidget(row)
+
+        current_right_layout.addStretch(1)
+
+        current_grid.addWidget(current_left, 0, 0)
+        current_grid.addWidget(current_right, 0, 1)
+        current_grid.setColumnStretch(0, 1)
+        current_grid.setColumnStretch(1, 1)
+        content_layout.addLayout(current_grid)
+
+        current_range = QLabel("Current reference range: 1–300 µA")
+        current_range.setObjectName("rangeLabel")
+        content_layout.addWidget(current_range)
+
+        content_layout.addStretch(1)
+        root.addWidget(content, 1)
+
+        # Status and action buttons
+        footer = QFrame()
+        footer.setObjectName("footer")
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(12, 10, 12, 10)
+        footer_layout.setSpacing(10)
+
+        self.status_label = QLabel("Board not initialized. Configure values, then initialize the board.")
+        self.status_label.setObjectName("statusLabel")
+        footer_layout.addWidget(self.status_label)
+
+        self.pending_label = QLabel("Changes pending: 0")
+        self.pending_label.setObjectName("pendingLabel")
+        footer_layout.addWidget(self.pending_label)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+
+        self.configure_button = QPushButton("Configure Board")
+        self.configure_button.setObjectName("primaryButton")
+        self.configure_button.setMinimumWidth(150)
+        self.configure_button.clicked.connect(self.configure_board)
+        buttons.addWidget(self.configure_button)
+        footer_layout.addLayout(buttons)
+        root.addWidget(footer)
+
+        self._refresh_pending_state()
+
+    def get_current_config(self):
+        return {
+            "ldos": {number: row.get_config() for number, row in self.ldo_rows.items()},
+            "currents_ua": {number: row.get_value() for number, row in self.current_rows.items()},
+        }
+
+    def set_config(self, config):
+        for number, row in self.ldo_rows.items():
+            row.set_config(config["ldos"][number])
+        for number, row in self.current_rows.items():
+            row.set_value(config["currents_ua"][number])
+
+    def _mark_pending(self, *_):
+        self._refresh_pending_state()
+
+    def _count_pending_changes(self):
+        current = self.get_current_config()
+        baseline = self.applied_config if self.applied_config is not None else self.baseline_config
+        count = 0
+
+        for number, current_ldo in current["ldos"].items():
+            baseline_ldo = baseline["ldos"][number]
+            for field in ("enabled", "mode", "voltage"):
+                if current_ldo[field] != baseline_ldo[field]:
+                    count += 1
+
+        for number, current_value in current["currents_ua"].items():
+            if current_value != baseline["currents_ua"][number]:
+                count += 1
+
+        return count
+
+    def _refresh_pending_state(self):
+        pending_count = self._count_pending_changes()
+        has_changes = pending_count > 0
+        self.pending_label.setText(
+            f"Changes pending: {pending_count}"
+        )
+
+        if self.applied_config is None:
+            self.status_label.setText(
+                "Board not configured. Enter values and select Configure Board."
+            )
+        elif has_changes:
+            self.status_label.setText("Pending changes — select Configure Board to apply them.")
+        else:
+            self.status_label.setText("Configuration is up to date.")
+
+    def _validate_vps_inputs(self):
+        errors = []
+        first_invalid_row = None
+
+        for row in self.ldo_rows.values():
+            row.set_voltage_error()
+
+        for number, row in self.ldo_rows.items():
+            config = row.get_config()
+            is_vps = number <= 4 or config["mode"] == "Supply"
+
+            if not config["enabled"] or not is_vps:
+                continue
+
+            voltage = config["voltage"]
+            if not math.isfinite(voltage) or not (VPS_MIN_V <= voltage <= VPS_MAX_V):
+                message = (
+                    f"LDO {number} Voltage must be between "
+                    f"{VPS_MIN_V:.3f} V and {VPS_MAX_V:.1f} V for VPS mode."
+                )
+                row.set_voltage_error(message)
+                errors.append(message)
+                if first_invalid_row is None:
+                    first_invalid_row = row
+
+        if first_invalid_row is not None:
+            first_invalid_row.voltage_spin.setFocus()
+            QMessageBox.warning(
+                self,
+                "Invalid VPS voltage",
+                "Please correct the following field(s) before continuing:\n\n"
+                + "\n".join(f"• {message}" for message in errors),
+            )
+            return False
+
+        return True
+
+    def _build_vps_configuration(self, config):
+        result = {
+            "ldo_enable_bits": {},
+            "dp_channels": {},
+            "ldo_results": {},
+            "current_reference_results": {},
+            "switch_bits": {f"SW{i}": 0 for i in range(1, 5)},
+        }
+
+        for number, ldo in config["ldos"].items():
+            enabled_bit = 1 if ldo["enabled"] else 0
+            result["ldo_enable_bits"][number] = enabled_bit
+
+            if not ldo["enabled"]:
+                result["ldo_results"][number] = {
+                    "enabled": False,
+                    "mode": ldo["mode"],
+                }
+                continue
+
+            if number >= 5 and ldo["mode"] == "Bias":
+                dp2_channel = number - 4
+                dp3_channel = 9 - number
+                dp2_code = 0
+                target_vb = ldo["voltage"]
+                target_rwb = vb_voltage_to_resistance(target_vb)
+                dp3_code, raw_code = resistance_to_vb_rdac_code(target_rwb)
+                actual_rwb = rdac_code_to_resistance(dp3_code)
+                actual_vb = resistance_to_vb_voltage(actual_rwb)
+
+                result["dp_channels"][(2, dp2_channel)] = dp2_code
+                result["dp_channels"][(3, dp3_channel)] = dp3_code
+                result["switch_bits"][f"SW{dp2_channel}"] = 1
+                result["ldo_results"][number] = {
+                    "enabled": True,
+                    "mode": "Bias",
+                    "target_v": target_vb,
+                    "rf_ohms": 0.0,
+                    "raw_code": 0.0,
+                    "rdac_code": dp2_code,
+                    "actual_rwb_ohms": rdac_code_to_resistance(dp2_code),
+                    "actual_v": VPS_MIN_V,
+                    "voltage_error_v": VPS_MIN_V - VPS_MIN_V,
+                    "dp": 2,
+                    "channel": dp2_channel,
+                    "dp3_channel": dp3_channel,
+                    "dp3_target_rwb_ohms": target_rwb,
+                    "dp3_raw_code": raw_code,
+                    "dp3_rdac_code": dp3_code,
+                    "dp3_actual_rwb_ohms": actual_rwb,
+                    "dp3_actual_vb": actual_vb,
+                    "dp3_voltage_error_v": actual_vb - target_vb,
+                    "switch": f"SW{dp2_channel}",
+                    "switch_value": 1,
+                }
+                continue
+
+            target_v = ldo["voltage"]
+            rf_ohms = vps_voltage_to_resistance(target_v)
+            rdac_code, raw_code = resistance_to_rdac_code(rf_ohms)
+            actual_rwb_ohms = rdac_code_to_resistance(rdac_code)
+            actual_v = resistance_to_vps_voltage(actual_rwb_ohms)
+
+            dp_number = 1 if number <= 4 else 2
+            channel = number if number <= 4 else number - 4
+
+            result["dp_channels"][(dp_number, channel)] = rdac_code
+            result["ldo_results"][number] = {
+                "enabled": True,
+                "mode": "Supply",
+                "target_v": target_v,
+                "rf_ohms": rf_ohms,
+                "raw_code": raw_code,
+                "rdac_code": rdac_code,
+                "actual_rwb_ohms": actual_rwb_ohms,
+                "actual_v": actual_v,
+                "voltage_error_v": actual_v - target_v,
+                "dp": dp_number,
+                "channel": channel,
+            }
+
+        for ref_number, current_ua in config["currents_ua"].items():
+            n_value = current_reference_n(current_ua)
+            target_rset = current_to_rset_ohms(current_ua, n_value)
+            code, raw_code, saturated = rset_to_dp4_code(target_rset)
+            actual_rset = rdac_code_to_resistance(code)
+            actual_current_ua = resistance_to_current_ua(actual_rset, n_value)
+
+            result["dp_channels"][(4, ref_number)] = code
+            result["current_reference_results"][ref_number] = {
+                "current_reference": ref_number,
+                "target_current_ua": current_ua,
+                "n": n_value,
+                "VR_V": CURRENT_REF_VR_V,
+                "target_rset_ohms": target_rset,
+                "raw_code": raw_code,
+                "rdac_code": code,
+                "actual_rset_ohms": actual_rset,
+                "back_calculated_current_ua": actual_current_ua,
+                "current_error_ua": actual_current_ua - current_ua,
+                "code_saturated": saturated,
+                "digital_pot": "DP4",
+                "channel": ref_number,
+            }
+
+        return result
+
+    def _update_back_calculated_fields(self, result):
+        """Show the modeled, back-calculated outputs after RDAC quantization."""
+        for number, row in self.ldo_rows.items():
+            item = result["ldo_results"].get(number)
+            if not item or not item.get("enabled"):
+                row.set_actual_value(None)
+            elif item.get("mode") == "Bias":
+                row.set_actual_value(item["dp3_actual_vb"])
+            else:
+                row.set_actual_value(item["actual_v"])
+
+        for number, row in self.current_rows.items():
+            item = result["current_reference_results"].get(number)
+            row.set_actual_value(item["back_calculated_current_ua"] if item else None)
+
+    def _save_hardware_binary_file(self, vps_result):
+        """Build and overwrite the target JSON hex payload file."""
+        if not os.path.exists(TARGET_DIR):
+            try:
+                os.makedirs(TARGET_DIR, exist_ok=True)
+            except OSError as e:
+                QMessageBox.critical(self, "Directory Error", f"Could not create target directory:\n{TARGET_DIR}\n\n{e}")
+                return False, None
+
+        file_path = os.path.join(TARGET_DIR, TARGET_FILENAME)
+        active_scan_hex = self.get_scan_chain_hex()
+        scan_bit_len = self.get_scan_bit_len() if active_scan_hex else 0
+        freq_n = self.get_frequency_n()
+        test_flag = self.get_test_flag()
+        hex_json_str = build_hardware_binary_json(
+            vps_result,
+            active_scan_hex,
+            freq_n,
+            test_flag,
+            scan_bit_len=scan_bit_len,
+        )
+
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(hex_json_str)
+                f.write("\n")
+        except OSError as error:
+            QMessageBox.critical(
+                self,
+                "Could Not Save Configuration",
+                f"The target file could not be overwritten:\n{file_path}\n\n{error}",
+            )
+            return False, None
+
+        return True, hex_json_str
+
+    def _show_confirmation_dialog(self, hex_json_str, status_summary):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Board Configuration Complete")
+        dialog.setMinimumSize(700, 380)
+        d_layout = QVBoxLayout(dialog)
+
+        d_layout.addWidget(QLabel(status_summary))
+        d_layout.addWidget(
+            QLabel(f"Hex JSON Payload written to {os.path.join(TARGET_DIR, TARGET_FILENAME)}:")
+        )
+        txt = QTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(hex_json_str)
+        txt.setStyleSheet("font-family: Consolas, monospace; font-size: 11pt;")
+        d_layout.addWidget(txt)
+
+        close_btn = QPushButton("Close", dialog)
+        close_btn.clicked.connect(dialog.accept)
+        d_layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        dialog.exec()
+
+    def _on_jtag_send_finished(self, success, status_msg):
+        self.configure_button.setEnabled(True)
+        self.status_label.setText(status_msg)
+        self._show_confirmation_dialog(self._pending_hex_json, status_msg)
+
+    def configure_board(self):
+        """Configure the board, write Hex JSON to disk, and immediately run JTAG transmission without closing GUI."""
+        if self._sender_worker is not None and self._sender_worker.isRunning():
+            return
+
+        if not self._validate_vps_inputs():
+            return
+
+        current_config = deepcopy(self.get_current_config())
+        vps_result = self._build_vps_configuration(current_config)
+
+        # Write dynamic Hex JSON to disk
+        success, hex_json_str = self._save_hardware_binary_file(vps_result)
+        if not success:
+            return
+
+        # Update GUI fields with back-calculated rounded values
+        self._update_back_calculated_fields(vps_result)
+
+        self.applied_config = current_config
+        self.last_vps_configuration = vps_result
+        self.last_configured_scan_chain_data = self.get_scan_chain_hex()
+        self._refresh_pending_state()
+        self._pending_hex_json = hex_json_str
+
+        # Automatically trigger JTAG send config in background thread
+        self.configure_button.setEnabled(False)
+        self.status_label.setText("Configuration saved. Sending configuration to board via JTAG...")
+
+        self._sender_worker = ConfigSenderWorker(self)
+        self._sender_worker.finished_signal.connect(self._on_jtag_send_finished)
+        self._sender_worker.start()
+
+
+# ---------------------------------------------------------------------
+# Main application
+# ---------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Universal Test Board")
+        self.resize(1180, 820)
+        self.setMinimumSize(900, 650)
+
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+
+        self.scan_chain_hex = ""
+        self.scan_bit_len = 0
+        self.frequency_n = 1
+        self.test_flag = False
+
+        self.home_screen = HomeScreen(self.show_board_control, self.show_scan_chain)
+        self.board_screen = BoardControlScreen(
+            self.show_home,
+            self.get_scan_chain_hex,
+            self.get_scan_bit_len,
+            self.get_frequency_n,
+            self.get_test_flag,
+        )
+        self.scan_chain_screen = ScanChainScreen(
+            self.get_scan_chain_hex,
+            self.get_scan_bit_len,
+            self.get_frequency_n,
+            self.get_test_flag,
+            self.set_scan_chain_data,
+            self.show_home,
+        )
+
+        self.stack.addWidget(self.home_screen)
+        self.stack.addWidget(self.board_screen)
+        self.stack.addWidget(self.scan_chain_screen)
+        self.stack.setCurrentWidget(self.home_screen)
+
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #f4f6f9;
+                color: #202938;
+                font-family: "Segoe UI", Arial, sans-serif;
+                font-size: 14px;
+            }
+            QLabel#mainTitle {
+                font-size: 30px;
+                font-weight: 700;
+                color: #17243a;
+            }
+            QLabel#subtitle, QLabel#muted {
+                color: #64748b;
+                font-size: 14px;
+            }
+            QLabel#pageTitle {
+                font-size: 26px;
+                font-weight: 800;
+                color: #17243a;
+            }
+            QLabel#sectionTitle {
+                font-size: 20px;
+                font-weight: 800;
+                color: #17243a;
+                padding: 4px 0;
+            }
+            QFrame#card {
+                background-color: white;
+                border: 1px solid #d6e0ec;
+                border-radius: 12px;
+            }
+            QFrame#footer {
+                background-color: white;
+                border: 1px solid #dce3ec;
+                border-radius: 10px;
+            }
+            QLabel#rangeLabel {
+                color: #173d68;
+                background-color: #e5effb;
+                border: 1px solid #c9def5;
+                border-radius: 8px;
+                font-size: 17px;
+                font-weight: 800;
+                padding: 9px 14px;
+            }
+            QLabel#statusLabel {
+                color: #334155;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            QFrame#card QLabel {
+                font-size: 15px;
+                font-weight: 700;
+            }
+            QLineEdit, QComboBox {
+                background-color: #ffffff;
+                color: #202938;
+                border: 1px solid #cbd5e1;
+                border-radius: 7px;
+                padding: 5px 8px;
+                min-height: 25px;
+                font-size: 14px;
+                font-weight: 600;
+                selection-background-color: #3974c6;
+                selection-color: #ffffff;
+            }
+            QTextEdit#scanChainEditor {
+                background-color: #ffffff;
+                color: #202938;
+                border: 1px solid #cbd5e1;
+                border-radius: 7px;
+                padding: 10px;
+                font-family: Consolas, "Courier New", monospace;
+                font-size: 15px;
+                selection-background-color: #3974c6;
+                selection-color: #ffffff;
+            }
+            QTextEdit#scanChainEditor:focus {
+                border: 1px solid #3974c6;
+            }
+            QLineEdit#unusedNumericEditor {
+                background-color: #ffffff;
+                color: #202938;
+                border: none;
+                border-radius: 0px;
+                padding: 0px;
+                min-height: 20px;
+                selection-background-color: #3974c6;
+                selection-color: #ffffff;
+            }
+            QLineEdit:focus, QComboBox:focus {
+                border: 1px solid #3974c6;
+            }
+            QCheckBox {
+                spacing: 8px;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QPushButton {
+                border: 1px solid #cbd5e1;
+                border-radius: 7px;
+                padding: 9px 15px;
+                background-color: white;
+                color: #243247;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #edf2f8;
+            }
+            QPushButton:disabled {
+                color: #9aa5b4;
+                background-color: #edf0f4;
+            }
+            QPushButton#largeButton {
+                font-size: 20px;
+                font-weight: 700;
+                border: 1px solid #d1dbe8;
+                border-radius: 12px;
+                background-color: white;
+                padding: 20px;
+            }
+            QPushButton#largeButton:hover {
+                background-color: #eaf2fc;
+                border: 1px solid #8fb5e8;
+            }
+            QPushButton#primaryButton {
+                background-color: #245fa8;
+                color: white;
+                border: 1px solid #245fa8;
+            }
+            QPushButton#primaryButton:hover {
+                background-color: #1c4e8d;
+            }
+            QPushButton#secondaryButton {
+                background-color: #f8fafc;
+            }
+        """)
+
+    def show_board_control(self):
+        self.stack.setCurrentWidget(self.board_screen)
+
+    def show_scan_chain(self):
+        saved = self.get_scan_chain_hex()
+        self.scan_chain_screen.code_editor.setPlainText(saved)
+        saved_bit_len = self.get_scan_bit_len()
+        self.scan_chain_screen.bit_len_input.setText(str(saved_bit_len) if saved_bit_len > 0 else "")
+        self.scan_chain_screen.n_input.setText(str(self.get_frequency_n()))
+        self.scan_chain_screen.readback_box.setChecked(self.get_test_flag())
+        self.scan_chain_screen.readback_box.setText("Yes" if self.get_test_flag() else "No")
+        self.stack.setCurrentWidget(self.scan_chain_screen)
+
+    def set_scan_chain_data(self, hex_data, bit_len_val, n_val, test_val):
+        self.scan_chain_hex = hex_data
+        self.scan_bit_len = bit_len_val
+        self.frequency_n = n_val
+        self.test_flag = test_val
+
+    def get_scan_chain_hex(self):
+        return self.scan_chain_hex
+
+    def get_scan_bit_len(self):
+        return self.scan_bit_len
+
+    def get_frequency_n(self):
+        return self.frequency_n
+
+    def get_test_flag(self):
+        return self.test_flag
+
+    def show_home(self):
+        self.stack.setCurrentWidget(self.home_screen)
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
